@@ -1,0 +1,77 @@
+# vshell-rebuild 一键部署：vshell 服务 + TLS 反向代理 + 命名卷 + healthcheck + 日志轮转
+#
+#   ./deploy/gen_cert.sh
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#   # 管理面 HTTP  http://<host>:8083（可用 VSHELL_PORT 改宿主端口）
+#   # TLS 反代      https://<host>:18443（可用 VSHELL_TLS_PORT 改宿主端口）
+#
+# 默认账号 admin / qwe123qwe；上线前改 conf/setting.conf 里的 web_password / license /
+# web_jwt_secret（卷名 vshell-conf 或挂载 ./conf）。载荷资产 _assets 已打进镜像。
+services:
+  vshell:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      pull: false
+    image: ${VSHELL_IMAGE:-vshell:4.9.3}
+    container_name: ${VSHELL_CONTAINER:-vshell}
+    restart: unless-stopped
+    ports:
+      - "${VSHELL_PORT:-8083}:8083"          # 管理面 web_port
+      - "${VSHELL_TUN_PORT:-28090}:${VSHELL_TUN_PORT:-28090}"    # 示例隧道端口（宿主/容器同号，按需增删）
+    expose:
+      - "9998"                               # pprof 只暴露给容器网络，不映射宿主
+    volumes:
+      - vshell-db:/app/db
+      - vshell-conf:/app/conf
+      - vshell-plugins:/app/plugins
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      VSSGEO: ${VSSGEO:-0}                   # 离线/内网默认关闭握手归属地查询（0=关）
+    command: ["-conf", "conf", "-db", "db/data.db", "-plugins", "plugins"]
+    healthcheck:
+      test: ["CMD-SHELL", "p=$$(sed -n 's/^web_port=//p' /app/conf/setting.conf); [ -n \"$$p\" ] || p=8083; nc -z 127.0.0.1 \"$$p\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.proxy
+      pull: false
+    image: ${VSHELL_PROXY_IMAGE:-vshell-proxy:4.9.3}
+    container_name: ${VSHELL_PROXY_CONTAINER:-vshell-proxy}
+    restart: unless-stopped
+    depends_on:
+      vshell:
+        condition: service_healthy
+    ports:
+      - "${VSHELL_TLS_PORT:-18443}:443"
+      - "${VSHELL_REDIRECT_PORT:-18080}:80"
+    volumes:
+      - ./tls:/tls:ro
+    command: ["-listen", ":443", "-redirect", ":80", "-cert", "/tls/server.crt",
+              "-key", "/tls/server.key", "-backend", "http://vshell:8083"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --no-check-certificate https://127.0.0.1/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  vshell-db:
+  vshell-conf:
+  vshell-plugins:

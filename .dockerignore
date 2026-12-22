@@ -1,0 +1,6 @@
+dist
+db
+rv
+tools/probe
+*.log
+rv-race

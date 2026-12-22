@@ -1,0 +1,10 @@
+/rv
+/rv-race
+/dist
+/db
+*.log
+.DS_Store
+/download/*
+!/download/.gitkeep
+
+/deploy/tls/

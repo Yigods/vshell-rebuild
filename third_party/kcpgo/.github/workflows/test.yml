@@ -1,0 +1,178 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.test.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+        test:
+          - name: full
+            command: go test ./...
+          - name: short-race
+            command: go test -short -race ./...
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run tests
+        shell: bash
+        run: ${{ matrix.test.command }}
+      - name: Test debug logging with race detector
+        if: matrix.os == 'ubuntu-latest' && matrix.test.name == 'short-race'
+        run: go test -race -tags debug -run '^TestSetLoggerConcurrentWithKCPTrace$' .
+
+  linux-batch:
+    name: Linux batch / ${{ matrix.mode.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+          - name: default
+            tags: ""
+          - name: "on"
+            tags: kcp_mmsg_on
+          - name: "off"
+            tags: kcp_mmsg_off
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test batch selection and wildcard replies
+        run: go test -race -count=1 -tags "${{ matrix.mode.tags }}" -run '^(TestBatchBuildTag|TestWildcardListenerReplySource)$' .
+
+  macos-batch:
+    name: macOS batch
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run tests
+        shell: bash
+        run: go test -tags experimental_darwin_mmsg ./...
+
+  freebsd:
+    name: FreeBSD / ${{ matrix.test.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+          - name: full
+            command: go test ./...
+          - name: short-race
+            command: go test -short -race ./...
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.0"
+          usesh: true
+          run: |
+            set -eu
+            fetch -o /tmp/go.tar.gz \
+              https://go.dev/dl/go1.26.2.freebsd-amd64.tar.gz
+            tar -C /tmp -xzf /tmp/go.tar.gz
+            export PATH="/tmp/go/bin:$PATH"
+            go version
+            ${{ matrix.test.command }}
+
+  netbsd:
+    name: NetBSD / ${{ matrix.test.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+          - name: full
+            command: go test ./...
+          - name: batch
+            command: go test -tags kcp_mmsg_on ./...
+          - name: short-race
+            command: go test -short -race ./...
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests in NetBSD VM
+        uses: vmactions/netbsd-vm@v1
+        with:
+          release: "11.1"
+          usesh: true
+          run: |
+            set -eu
+            sysctl -w kern.somaxkva=2147483647
+            sysctl -w kern.sbmax=33554432
+            sysctl -w net.inet.udp.sendspace=16777216
+            sysctl -w net.inet.udp.recvspace=16777216
+            sysctl -w net.inet6.udp6.sendspace=16777216
+            sysctl -w net.inet6.udp6.recvspace=16777216
+            sysctl -w net.inet.tcp.sendbuf_max=16777216
+            sysctl -w net.inet.tcp.recvbuf_max=16777216
+            sysctl -w net.inet.tcp.sendbuf_inc=131072
+            sysctl -w net.inet.tcp.recvbuf_inc=131072
+            sysctl -w net.inet6.tcp6.sendbuf_max=16777216
+            sysctl -w net.inet6.tcp6.recvbuf_max=16777216
+            sysctl -w net.inet.ip.ifq.maxlen=1024
+            sysctl -w net.inet6.ip6.ifq.maxlen=1024
+            sysctl -w kern.mbuf.nmbclusters=250000
+            ftp -o /tmp/go.tar.gz \
+              https://go.dev/dl/go1.26.2.netbsd-amd64.tar.gz
+            tar -C /tmp -xzf /tmp/go.tar.gz
+            export PATH="/tmp/go/bin:$PATH"
+            go version
+            ${{ matrix.test.command }}
+
+  openbsd:
+    name: OpenBSD / ${{ matrix.test.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+          - name: full
+            command: go test ./...
+          - name: batch
+            command: go test -tags kcp_mmsg_on ./...
+          # OpenBSD does not support the race detector
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests in OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          release: "8.0"
+          usesh: true
+          run: |
+            set -eu
+            sysctl -w net.inet.udp.sendspace=2097152
+            sysctl -w net.inet.udp.recvspace=2097152
+            sysctl -w kern.maxclusters=262144
+            ulimit -n 65536
+            ftp -o /tmp/go.tar.gz \
+              https://go.dev/dl/go1.26.2.openbsd-amd64.tar.gz
+            tar -C /tmp -xzf /tmp/go.tar.gz
+            export PATH="/tmp/go/bin:$PATH"
+            go version
+            ${{ matrix.test.command }}

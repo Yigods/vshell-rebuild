@@ -1,0 +1,62 @@
+package remote
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+// 官方抓包里的请求信封原文（/file/ls，Type=B）。我们造出来的必须逐字节一致。
+const wantLsJSON = `{"ConnType":"v","Host":"v","LocalProxy":false,"RemoteAddr":"v",` +
+	`"Req":{"Pass":"v","Type":"B","File":null,"Z1":"/tmp","Z2":"","Z3":"","Z4":"","Z5":""},` +
+	`"Option":{"Timeout":5000000000}}`
+
+const wantDiskJSON = `{"ConnType":"v","Host":"v","LocalProxy":false,"RemoteAddr":"v",` +
+	`"Req":{"Pass":"v","Type":"A","File":null,"Z1":"","Z2":"","Z3":"","Z4":"","Z5":""},` +
+	`"Option":{"Timeout":5000000000}}`
+
+func TestEnvelopeMatchesCapture(t *testing.T) {
+	if got := string(envelope("B", "/tmp")); got != wantLsJSON {
+		t.Fatalf("ls 信封不一致\n got=%s\nwant=%s", got, wantLsJSON)
+	}
+	if got := string(envelope("A", "")); got != wantDiskJSON {
+		t.Fatalf("getdisk 信封不一致\n got=%s\nwant=%s", got, wantDiskJSON)
+	}
+}
+
+// OSS 请求：Z1~Z4 是四个 OSS 参数、Z5 是对象路径。
+//
+// 依据是 `FileController.DownloadToOSS` 的反汇编：Pass="v"、Type="OSS" 之后依次填
+// 5 个值（4 个读完参数直接塞进去 + 1 个 join(path,"/",target)）。字段顺序
+// Pass/Type/File/Z1..Z5 决定了它们落在 Z1..Z5。
+// Z5 = path + "/" + target（纯拼接），空 path 时才等价于 "/target"。
+func TestOSSObjectPath(t *testing.T) {
+	cases := []struct{ path, target, want string }{
+		{"/tmp/dir", "a.txt", "/tmp/dir/a.txt"},
+		{"", "a.txt", "/a.txt"},
+		{"/tmp/dir/", "a.txt", "/tmp/dir//a.txt"}, // 不合并斜杠（官方 concatstring3）
+		{"/", "a.txt", "//a.txt"},
+	}
+	for _, c := range cases {
+		if got := ossObjectPath(c.path, c.target); got != c.want {
+			t.Errorf("ossObjectPath(%q,%q)=%q, want %q", c.path, c.target, got, c.want)
+		}
+	}
+}
+
+func TestOSSEnvelopeSlots(t *testing.T) {
+	var f fileReq
+	f.ConnType, f.Host, f.RemoteAddr = "v", "v", "v"
+	f.Req.Pass, f.Req.Type = "v", "OSS"
+	f.Req.Z1, f.Req.Z2, f.Req.Z3, f.Req.Z4, f.Req.Z5 = "ep:9000", "AKID", "SKEY", "bktest", "/a.txt"
+	f.Option.Timeout = 5e9
+	b, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"ConnType":"v","Host":"v","LocalProxy":false,"RemoteAddr":"v",` +
+		`"Req":{"Pass":"v","Type":"OSS","File":null,"Z1":"ep:9000","Z2":"AKID",` +
+		`"Z3":"SKEY","Z4":"bktest","Z5":"/a.txt"},"Option":{"Timeout":5000000000}}`
+	if string(b) != want {
+		t.Fatalf("OSS 信封不一致\n got=%s\nwant=%s", b, want)
+	}
+}

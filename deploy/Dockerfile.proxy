@@ -1,0 +1,18 @@
+# 轻量 TLS 反代镜像（只依赖标准库，构建上下文为 deploy/ 目录）
+FROM golang:1.26-alpine AS build
+ARG GOPROXY=
+ENV GOPROXY=${GOPROXY}
+WORKDIR /src
+COPY proxy.go .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/proxy ./proxy.go
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata \
+ && addgroup -g 10001 vshell && adduser -D -u 10001 -G vshell vshell
+COPY --from=build /out/proxy /usr/local/bin/proxy
+USER vshell
+EXPOSE 443 80
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD wget -q -O /dev/null --no-check-certificate https://127.0.0.1/healthz || exit 1
+ENTRYPOINT ["/usr/local/bin/proxy"]
+CMD ["-listen", ":443", "-redirect", ":80", "-cert", "/tls/server.crt", "-key", "/tls/server.key", "-backend", "http://vshell:8083"]

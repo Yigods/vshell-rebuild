@@ -1,0 +1,24 @@
+# systemd 单元：install -m644 deploy/vshell.service /etc/systemd/system/vshell.service
+# 目录约定：/opt/vshell/{vshell,_assets,conf,db,plugins}
+[Unit]
+Description=VShell rebuild (v4.9.3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vshell
+Group=vshell
+WorkingDirectory=/opt/vshell
+ExecStart=/opt/vshell/vshell -conf conf -db db/data.db -plugins plugins
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+# 只让系统目录可写，程序目录只读
+ReadWritePaths=/opt/vshell/db /opt/vshell/conf /opt/vshell/plugins
+ProtectSystem=full
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
