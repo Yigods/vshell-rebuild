@@ -6431,3 +6431,41 @@ operation not permitted (MEMLOCK may be too low...)`），所以 `tcp_ebpf` 用�
 - 最终镜像 `vshell:4.9.3-r135` / `vshell-proxy:4.9.3-r135`：
   `docker compose up -d --build` 两服务 healthy，`docker_e2e` 18/0、
   `compose_check --online` 5/0，测试后容器/卷/网络/证书已清理。
+
+
+---
+
+## 136 轮：Windows 11 真客户端实机测试（Tailscale 远程 Windows）
+
+### 1. 环境
+
+macOS 本机 Tailscale IP `100.104.230.76`，tailnet 内 Windows 节点 `Yigod`
+（`100.105.146.79`，Windows 11 Pro 10.0.26200 x64，`~/.ssh/config` 有 Host `windows`）。
+重建版用 `docker run --name vshell-win -p 18084:8083 -p 38100-38300:38100-38300/tcp+udp
+-e VSSGEO=0 vshell:4.9.3-r135` 起在 Docker Desktop，Windows 经 Tailscale 直连
+（注意 Windows 有 Karing 代理 127.0.0.1:3067，curl/urllib 要清代理或 `--noproxy "*"`）。
+
+### 2. 实测结果（官方 4.9.3 windows_amd64 真客户端）
+
+- **传输**：
+  - `tcp` 上线：`OsName=windows_amd64`、`HostName=Yigod`、`LocalIP=169.254.127.109`、
+    `UserName=Yigod\27814`、`Addr=127.0.0.1 一侧`；`/api/file/ls` 读 `C:\`(48 项)/`D:\`(142 项)/
+    `C:\Users\27814`(101 项) 正常，中文内容 edit/cat 正确；
+  - `ws`、`kcp`、`dns` 三种传输均上线并完成 file/shell/dellist 全套操作；
+  - `dns` 的 `/client/list` Addr 同 linux 为 16 位十六进制会话 id；
+  - `oss` 传输用 `tools/windows_oss_stub.py` 18295 对拍上线成功（`/client/list` 可见）。
+- **文件操作**：mkdir/touch/edit/cat/mv/modifytime/rmlist/rm 全部 code=0；`mv` 参数为
+  `path`+`target`+`to`（最初用错参数名报了 Windows 原生 rename 错，属测试参数误用，不是实现问题）。
+- **shell**：`/api/terminal/shell` code=0（Windows 默认 PowerShell）。
+- **隧道**：tcp 端口转发回显 `ECHO:TCPWIN`、socks5 cmd=1 CONNECT 回显 `ECHO:WIN-S5`
+  （目标为 Windows 侧 Python echo，`tools/windows_echo.py`）。
+- **ebpf**：Windows 容器里 `ebpf=1` 载荷同样因 Docker 无 CAP_BPF/MEMLOCK 报
+  `map create: operation not permitted`（环境限制，与 Linux 容器一致）；服务端 ebpf
+  标记连接逻辑已在 `reverse_e2e` 的 listen 客户端上验证。
+
+### 3. 工具化
+
+新增 `tools/windows_tailscale_test.py`（默认跑 tcp/ws/kcp/dns + 隧道，`--with-oss` /
+`--with-doh` 自动起 OSS 桩/DoH 中继，`--skip-tunnels` 只跑传输）+ `tools/windows_echo.py`
++ `tools/windows_oss_stub.py`；在干净服务端上复跑 `windows_tailscale_test.py` **49/0**
+（4 传输 × 11 项 + 隧道 5 项）。

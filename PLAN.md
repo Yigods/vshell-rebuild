@@ -52,6 +52,8 @@ s5udp 48、payloads 174、e2e 117、tunproxy 41、docker_e2e 18、真客户端 s
   ≥5 客户端并发 + 每客户端多流；断线重连；服务端重启后恢复。
 - **验收**：功能矩阵全 PASS；30min soak 0 错；race 0 报告；产物（下载文件/插件输出/
   截图）内容校验一致。
+  （第 136 轮：Tailscale 真 Windows 11 实机跑官方 windows_amd64 客户端：tcp/ws/kcp/dns/oss
+  上线 + 文件/shell + tcp/socks5 隧道；`tools/windows_tailscale_test.py` 49/0。）
   （第 135 轮：`stage2_matrix 40/0`（arm64/amd64）、`--restart 47/0`、`stage2_five_host 5/0`、
   `reverse_e2e 36/0`；非 TCP 传输 Addr 口径对齐；30min soak / race soak / compose 复验结果见 `docs/BASELINE.md`。）
 

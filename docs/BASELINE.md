@@ -125,3 +125,31 @@
   里加了 `Addr` 断言（官方/重建都跑通）。
 - `tools/reverse_e2e.py` 加入 `run_all.sh`（36 项）；`tools/tunproxy_diff.py` 允许的
   ≤2 条偶发 DIFF 在 `run_all.sh` 里不再被误判为 ERR（工具本身仍因 DIFF>0 退出 1）。
+
+
+## 第 136 轮补充：Windows 11 真客户端实机测试（Tailscale）
+
+通过 Tailscale（`100.104.230.76` → Windows 节点 `Yigod` / `100.105.146.79`，Windows 11 Pro
+10.0.26200 x64）跑官方 4.9.3 `windows_amd64` 真客户端连 Docker 里的重建服务端（镜像
+`vshell:4.9.3-r135`，端口映射 18084 管理面 + 38100-38300 tcp/udp 给监听器/隧道）：
+
+| 项 | 结果 |
+|---|---|
+| `tcp` 传输（tcp/ws/kcp/dns 四传输全套） | 上线、`/client/list` OsName=windows_amd64、HostName=Yigod、LocalIP=169.254.127.109 |
+| 文件功能 | `ls C:\`(48 项)/`D:\`/用户目录、mkdir/touch/edit/cat(中文内容 "WIN_xxx_中文")、mv、modifytime、rmlist、rm 全部成功（`mv` 参数是 `path`+`target`+`to`） |
+| `terminal/shell` | code=0 ok（Windows 默认 PowerShell，`echo` 回显走 WS） |
+| `ws` 传输 | 上线 + 文件/shell/dellist 全过 |
+| `kcp` 传输 | 上线 + 文件/shell/dellist 全过（首次触发 Windows 客户端 5 分钟例行的 chan 重配窗口，重试后通过） |
+| `dns` 传输 | 上线（Addr 为 16 位十六进制会话 id，与 linux 一致）+ 文件/shell/dellist 全过（PublicDNS 必须写宿主 Tailscale IP） |
+| `oss` 传输 | 上线 + `/client/list` 可读（脚本 `tools/windows_oss_stub.py` 18295 + `--with-oss`） |
+| 隧道 | `tcp` 转发回显 `ECHO:TCPWIN`、`socks5 cmd=1 CONNECT` 回显 `ECHO:WIN-S5` 全过（目标为 Windows 侧 Python echo 服务） |
+| ebpf 载荷 | Windows 容器内（Docker 无 CAP_BPF/MEMLOCK）同样报 `map create: operation not permitted`，环境权限限制；服务端 `ebpf=true` 标记连接已在反向 listen 客户端上实跑验证 |
+
+工具：`tools/windows_tailscale_test.py`（默认 tcp/ws/kcp/dns + 隧道，`--with-oss`/`--with-doh`
+可选 OSS stub / 本地 DoH 中继；`--skip-tunnels` 只跑传输）、`tools/windows_echo.py`、
+`tools/windows_oss_stub.py`。注意 Windows 节点设了系统代理（Karing 127.0.0.1:3067），
+用 urllib/curl 直连 Tailscale 服务端时需清空 `HTTP_PROXY/HTTPS_PROXY` 或加 `--noproxy`；
+`file/ls` 结果字段是小写 `name/isDir/time/mode/size`。
+
+最终复跑（同一脚本，干净服务端）：`windows_tailscale_test.py` **49/0**（tcp/ws/kcp/dns 四传输
+各 11 项 + 隧道 5 项）。

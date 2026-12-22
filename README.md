@@ -104,6 +104,7 @@ python3 tools/stage2_matrix.py --arch linux_amd64 --remote vsx
 python3 tools/stage2_matrix.py --restart
 python3 tools/stage2_matrix.py --soak 1800
 python3 tools/reverse_e2e.py        # listen 模式真客户端 + /api/client/add（tcp/ebpf/ws/kcp）
+python3 tools/windows_tailscale_test.py --with-oss   # Tailscale Windows 11 真客户端全流程（需配好 ssh windows）
 python3 tools/stage2_five_host.py       # 宿主机：5 个不同 hostname 容器并发
 
 # 部署镜像后 e2e / compose TLS 反代检查
