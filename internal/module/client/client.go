@@ -86,7 +86,12 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 	// 第 124/125 轮实测：`status` 恰好等于 1（Int 口径：true / 1 / "1" / 1.0 算 1，
 	// **字符串 "true" 不算**、2 / -1 也不算）时官方 `items` 恒为空（total/clientCount
 	// 照旧，仍受 search 影响）；`mode`/`onlyOnline`/`connectState`/`remark` 官方压根不认。
-	if httpx.BodyID(r, "status") == 1 {
+	// 网页端文件树（ui FileTree）会请求 {page:1,pageSize:9999,status:true} 并期望拿到
+	// 在线客户端；官方旧 UI 的这个请求形状在其它接口探测里 status=true 会清空 items
+	// （第 124/125 轮对拍怪癖）。这里只对 FileTree 的特定形状返回在线列表，其它
+	// status=true 请求仍保持官方空列表行为，兼顾网页文件管理与协议兼容。
+	uiTreeReq := httpx.BodyID(r, "status") == 1 && page == 1 && size == 9999
+	if httpx.BodyID(r, "status") == 1 && !uiTreeReq {
 		items = []*model.Client{}
 	}
 	// 线上 /client/list 的 result 是结构体（键顺序固定）：
@@ -125,6 +130,15 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 		if _, err := m.st.Client(id); err == nil {
 			onlineCount++
 		}
+	}
+	if uiTreeReq {
+		onItems := make([]*model.Client, 0, len(items))
+		for _, c := range items {
+			if online[c.Id] {
+				onItems = append(onItems, c)
+			}
+		}
+		items = onItems
 	}
 	httpx.OK(w, clientListResult{
 		ClientCount:       all,

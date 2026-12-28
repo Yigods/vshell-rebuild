@@ -1,1 +1,1 @@
-import{d as e,Z as a,_ as n}from"./vv5r8L9Qx.js";const _=e({name:"FrameBlank",__name:"FrameBlank",setup(r){return(t,o)=>(a(),n("div"))}});export{_ as default};
+import{d as e,Z as a,_ as n}from"./vv5r8L9Qx.js?v=140";const _=e({name:"FrameBlank",__name:"FrameBlank",setup(r){return(t,o)=>(a(),n("div"))}});export{_ as default};

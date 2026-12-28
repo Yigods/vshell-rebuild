@@ -235,7 +235,14 @@ func (m *Module) simple(id int, req []byte, w http.ResponseWriter) {
 }
 
 // joinPath 拼 path + "/" + name（原程序不做 Clean，"/tmp"+"//opt" 就长这样）。
-func joinPath(path, name string) string { return path + "/" + name }
+// 唯一例外是根路径 "/"：Windows 客户端把 "//name" 判成非法路径，UI 文件树根节点
+// 正是 "/"，这里归一成 "/name"，Linux 上等价。
+func joinPath(path, name string) string {
+	if path == "/" {
+		return "/" + name
+	}
+	return path + "/" + name
+}
 
 // mkdir / touch / edit / rm / rmlist / mv / modifytime / wget：
 // 类型码和参数位置全部来自官方服务端的抓包（见 README）。

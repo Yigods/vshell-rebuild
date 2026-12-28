@@ -60,3 +60,18 @@ func TestOSSEnvelopeSlots(t *testing.T) {
 		t.Fatalf("OSS 信封不一致\n got=%s\nwant=%s", b, want)
 	}
 }
+
+func TestJoinPathRoot(t *testing.T) {
+	cases := []struct{ path, name, want string }{
+		{"/tmp/dir", "a.txt", "/tmp/dir/a.txt"},
+		{"", "a.txt", "/a.txt"},
+		{"/", "a.txt", "/a.txt"}, // Windows 客户端不接受 "//a.txt"（根路径归一）
+		{"/tmp/dir/", "a.txt", "/tmp/dir//a.txt"},
+		{`C:\`, "a.txt", `C:\/a.txt`},
+	}
+	for _, c := range cases {
+		if got := joinPath(c.path, c.name); got != c.want {
+			t.Errorf("joinPath(%q,%q)=%q, want %q", c.path, c.name, got, c.want)
+		}
+	}
+}

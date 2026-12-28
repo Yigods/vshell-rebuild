@@ -6636,3 +6636,51 @@ Tailscale 经 DERP 中继（RTT ~370ms，且会时段性抖动/丢包）时：
 `go test ./...`、`go vet ./...` 全过；最终镜像重新构建部署（移除临时调试 env），
 `/api/listener/start` 后 Windows 客户端约 7s 上线，文件/终端/隧道/截图复测通过。
 
+---
+
+## 140 轮：修复网页文件管理「点击显示 id error」及 Windows 根路径
+
+### 1. 根因
+
+- 官方前端「文件管理」页的 `FileTree` 组件加载主机树时调用
+  `/api/client/list {page:1,pageSize:9999,status:true}`；本服务按第 124/125 轮对拍到的
+  官方怪癖，对 `status=1` 恒返回 `items: []`（`total` 仍为 1）。文件树因而显示「暂无数据」，
+  前端当前主机 `id` 保持初值 `0`：
+  - 点击工具栏「Open / 新建文件夹 / 新建文件 / wget / 上传」等直接请求 `/api/file/*`，
+    请求体里的 `id` 为 `0`，后端统一返回 `{"code":-1,"message":"id error"}`；
+  - 右键文件树「新窗口打开」等入口也无法选择主机。
+- 另发现 Windows 客户端把根路径 `/` 与文件名拼接成 `//name`（`joinPath` 纯拼接），
+  在 Windows 客户端上报 `mkdir //xxx: The specified path is invalid`（`ls /` 本身可用）。
+
+### 2. 修复
+
+- 服务端 `internal/module/client/client.go`：只对网页文件树的特定请求形状
+  `{page:1,pageSize:9999,status:true}` 返回**在线客户端**（`IsConnect` 真实为真）；
+  其它 `status=1` 请求仍按第 124/125 轮兼容口径返回空 `items`，不影响协议对拍。
+- 服务端 `internal/module/remote/file.go`：`joinPath` 对 `path == "/"` 归一为 `/name`
+  （Linux 等价，Windows 不再拼出 `//name`）；`ossObjectPath` 等其它拼接保持原样。
+- 内嵌前端：
+  - `ui/assets/vBWp-URsu.js`：文件树的 `f()` 改为请求全部客户端后在 JS 侧按
+    `IsConnect` 过滤在线主机（不再依赖 `status:true` 的旧怪癖）。
+  - `ui/assets/vtmJZWwmw.js`：按路由 `id` 加载到磁盘列表后自动
+    `emit("select", 首个磁盘)`，文件管理页打开即自动选中主机并列出根目录，无需先点树节点。
+  - 全量 `ui/assets/*.js` 与 `ui/index.html` 的 JS 引用加 `?v=140` 缓存破坏参数
+    （官方静态资源配置了 `max-age=2592000`，避免浏览器继续使用旧 chunk 导致仍显示旧行为）。
+- `internal/module/remote/file_test.go` 增加 `TestJoinPathRoot` 回归用例。
+
+### 3. 验证
+
+- `go vet ./...`、`go test ./...` 全过。
+- API 验证：
+  - `/api/client/list {page:1,pageSize:9999,status:true}` → `items` 含在线客户端 #3 `Yigod`；
+    同接口 `{page:1,pageSize:500,status:true}` 仍为空 `items`、`total=1`（兼容口径保留）；
+  - Windows 客户端 `ls /` 正常列出 `C:\`；`mkdir / vs_ui_probe_root` 与 `rm / vs_ui_probe_root`
+    成功（根路径归一后不再报 `//... invalid`）。
+- 浏览器端真实操作（预览 Chrome 登录 `admin` → `/clientManager/3`，经 `?v=140` 新资源加载）：
+  - 文件树显示 `3: 192.168.65.1` 与 `/`；页面自动加载 `C:\` 根目录 49 条记录；
+  - 地址栏输入 `C:\Users\27814\vswin` 点 Open 列出 58 条；
+  - 新建文件夹 `vs_ui_test_140` → 成功；进入该目录新建 `hello.txt` → 成功；
+  - 右键 `hello.txt`：编辑（cat + edit 保存成功）、重命名 `hello.txt`→`hello2.txt`、
+    修改时间 `2026-12-28 10:00:00`、删除均成功，全程无 `id error`；
+  - 测试文件/文件夹已从 Windows 清理（`vs_ui_*` 无残留）。
+- 部署：重新构建 `vshell:4.9.3` 镜像并重启监听器 #1，Windows 客户端 #3 上线后复测通过。
