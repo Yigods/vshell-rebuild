@@ -82,33 +82,47 @@ func (s *session) ack(ch, recv uint32) error {
 // 抓包顺序是：S>C 05(窗口) → C>S 01 <流号> → S>C 03+数据。少了这一步，客户端
 // 收到数据也不认，直接把这轮丢掉。
 func (s *session) waitOpen(ch uint32) error {
-	// 好的 chan 大约 74ms 寿命、坏的 ~1ms。开流确认只等很短时间，等不到就换下一条，
-	// 别把 3 秒耗在一条死 chan 上。
-	// 客户端回 01 的延迟实测 1~10ms（它在处理 ping 交换），等太短会白白丢掉好 chan。
-	// 20ms 太短：浸泡（soak.py）里偶发客户端 >20ms 才回 01，就会把好 chan 当死 chan
-	// 扔掉并连带 close 掉，之后 5~10s 没 chan 可用 → 13% 的请求失败。
-	// 官方 60s 浸泡 1110 笔零失败，这里放宽到 300ms（仍在整次请求的 3s 预算内）。
-	w := 300 * time.Millisecond
+	// 高延迟链路（Tailscale relay 实测 RTT ~370ms）下，服务端 06 发出后
+	// 客户端 01 确认要等一个完整 RTT；原来 300ms 会在高延迟下必超时，且
+	// 重试换流号后把上一条流的 01 当成新流确认（流号不校验），导致请求发到
+	// 尚未打开的流上、整条 chan 后续所有请求都失败。这里改为默认等 10s
+	// （高延迟/转发链路 RTT 可达数秒），严格匹配当前流号，期间迟到的其它流
+	// 控制帧只忽略不消费业务状态。VSOPENWAIT 毫秒可覆盖。
+	w := 10 * time.Second
 	if v := os.Getenv("VSOPENWAIT"); v != "" {
 		if n, e := strconv.Atoi(v); e == nil && n > 0 {
 			w = time.Duration(n) * time.Millisecond
 		}
 	}
-	_ = s.c.SetReadDeadline(time.Now().Add(w))
+	dl := time.Now().Add(w)
+	_ = s.c.SetReadDeadline(dl)
 	defer s.restoreReqDeadline()
-	for i := 0; i < 8; i++ {
+	for {
 		pt, err := s.rd()
 		if err != nil {
 			return err
 		}
 		if len(pt) == 5 && pt[0] == ctlOpen {
-			return nil
+			got := binary.LittleEndian.Uint32(pt[1:])
+			if got == ch {
+				return nil
+			}
+			logx.Debugf("流 %d 忽略迟到的开流确认 流=%d (role+%v)", ch, got, time.Since(s.roleAt).Round(100*time.Microsecond))
+			continue
+		}
+		if len(pt) == 5 && pt[0] == ctlClose && binary.LittleEndian.Uint32(pt[1:]) == ch {
+			return errors.New("流已被关闭")
 		}
 		if len(pt) == 7 && binary.LittleEndian.Uint32(pt[1:5]) == 0xffffffff {
 			s.control(pt) // 期间可能有延迟探测，照常回
+			continue
 		}
+		// 上一笔请求迟到的数据/窗口帧：直接忽略，不把它们当成当前流的状态。
+		if len(pt) >= 5 && (pt[0] == ctlAck || pt[0] == ctlRespData || pt[0] == ctlReqData) {
+			continue
+		}
+		_ = s.dispatch(pt)
 	}
-	return errors.New("没等到开流确认")
 }
 
 // sendData 把一段数据切成片发出去：前面各片用 04，最后一片用 03。
@@ -194,7 +208,9 @@ func (s *session) restoreReqDeadline() {
 
 // waitAck 读帧直到拿到一条 05（对方上报已收字节）。期间收到的 ping 之类就地应答。
 func (s *session) waitAck(acked *int64) bool {
-	dl := time.Now().Add(3 * time.Second)
+	// 大块数据在慢链路（Tailscale relay）上回窗口确认可能超过 3s；
+	// 只有真正等不到窗口时才失败，避免大文件写入误报。
+	dl := time.Now().Add(15 * time.Second)
 	// 出去的时候恢复请求阶段的读超时（第 73 轮起默认是"不设超时"，见
 	// restoreReqDeadline / remote.go 的注释）。
 	defer s.restoreReqDeadline()
@@ -421,7 +437,9 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 	// ① 先陪客户端把 ping 交换做完：role 之后约 3ms 它会发 00+时间戳，我们回
 	//    00（服务端时间）+ 08（把它的时间原样送回），它再回 08 表示结束。
 	//    连 ping 都不发的就是"出生即死"那种 chan，立刻放弃（errDeadChan）。
-	probe := 8 * time.Millisecond
+	// 默认给 250ms 等客户端 ping（高延迟或角色刚建立时的竞态），不要用 8µs
+	// 一瞬就判死；VSPINGPROBE 仍以微秒覆盖。
+	probe := 1500 * time.Millisecond
 	if v := os.Getenv("VSPINGPROBE"); v != "" {
 		if n, e := strconv.Atoi(v); e == nil && n > 0 {
 			probe = time.Duration(n) * time.Microsecond
@@ -543,7 +561,16 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 		// 42.454 流 158 等开流确认失败 → 42.860 又有 ctl 回应）。重试最多 3 次，
 		// 3×300ms 仍在整次请求 3s 的预算内。
 		var openErr error
-		for attempt := 0; attempt < 3; attempt++ {
+		// 高延迟链路下 06 的确认本来就要一个 RTT，不再 300ms 一次换流号猛重试
+		// （换流号会让迟到的旧 01 与新流错位，客户端也会被连续 06 打乱状态）。
+		// 默认只发一次、等 waitOpen 的 10s；需要旧行为可用 VSOPENTRY 覆盖次数。
+		attempts := 1
+		if v := os.Getenv("VSOPENTRY"); v != "" {
+			if n, e := strconv.Atoi(v); e == nil && n > 0 {
+				attempts = n
+			}
+		}
+		for attempt := 0; attempt < attempts; attempt++ {
 			if err := s.ctl(ctlOpenChan, ch, nil); err != nil {
 				logx.Debugf("流 %d 发 06 失败(role+%v): %v", ch, time.Since(s.roleAt).Round(100*time.Microsecond), err)
 				return nil, err
@@ -559,10 +586,15 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 				break
 			}
 			logx.Debugf("流 %d 等开流确认失败(第 %d 次): %v", ch, attempt+1, openErr)
-			ch = s.nextChannel()
+			if attempt+1 < attempts {
+				ch = s.nextChannel()
+			}
 		}
 		if openErr != nil {
-			return nil, openErr
+			// 等不到确认说明这条 chan 的流状态已经坏了：返回可丢弃标记，让
+			// Request 关掉它并等客户端补一条新 chan，而不是把同一条死 chan 留在
+			// 注册表里让后续所有请求都超时。
+			return nil, errors.Join(errDeadChan, openErr)
 		}
 		logx.Debugf("流 %d 开流成功 (role+%v)", ch, time.Since(s.roleAt).Round(100*time.Microsecond))
 		if err := s.sendPayload(ch, req, false); err != nil {
@@ -618,7 +650,17 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 		}
 		return b
 	}
+	// 响应读取的空闲超时：客户端发截图首片可能要 30~60s，但任何阶段超过 90s
+	// 没有任何帧就认为这批流已经死了，释放 chan 并让 Request 丢弃它重连；
+	// 否则一个卡死的截图会永久独占整条 chan，后续所有文件/终端请求都失败。
+	respIdle := 90 * time.Second
+	if v := os.Getenv("VSRESPTIMEOUT"); v != "" {
+		if n, e := strconv.Atoi(v); e == nil && n > 0 {
+			respIdle = time.Duration(n) * time.Second
+		}
+	}
 	for {
+		_ = s.c.SetReadDeadline(time.Now().Add(respIdle))
 		pt, err := s.rd()
 		if err != nil {
 			// 末片（03）之后客户端**直接关连接**，不发 07；这时我们手上已经是
@@ -671,7 +713,12 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 			// recv 只累计**内容**字节（首片的 u32 长度头、"->|"、"|<-" 都不算）：
 			// 按整帧载荷累计时会比客户端自己的账多 7 字节，跨窗口那一笔会错位，
 			// 表现为大响应里偶尔少 1 个字节（1MB 的第 232838 字节处）。
-			recv += uint32(len(data))
+			// 客户端流控的"已发"按数据片整帧长度计（含首片 4 字节长度与
+			// "->|"/"|<-" 包边）；ack 的已收必须回同口径的整帧字节数。
+			// 原来这里只加去掉包边后的 len(data)，比客户端少 7 字节：小响应
+			// 无所谓，但截图这种 >192KB 的响应发到 46 片（窗口 191996 边界）
+			// 后客户端认为还有未确认字节，永远停在窗口边界不再发下一片。
+			recv += uint32(len(frame))
 			// 末片（03）：客户端随后就关流
 			if pt[0] == ctlReqData {
 				last = true

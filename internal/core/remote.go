@@ -36,7 +36,9 @@ func (s *Server) Request(clientID int, req, body []byte) ([]byte, error) {
 	// 45s soak 624/0（默认 300ms 时 12 笔失败、全是 `没有可用 chan`）。
 	// 客户端离线时仍然立刻返回（见上面 HasClient / 循环里的检查）。
 	// VSWAIT 秒可覆盖。
-	wait := 3 * time.Second
+	// 客户端连接刷新/重连（高延迟链路上约 5~6s）期间挂起的请求应等一会儿，
+	// 不要在 3s 就报 connection error；离线（完全没有连接）仍立刻返回。
+	wait := 20 * time.Second
 	if v := os.Getenv("VSWAIT"); v != "" {
 		if n, e := strconv.Atoi(v); e == nil && n >= 0 {
 			wait = time.Duration(n) * time.Second
@@ -63,9 +65,15 @@ func (s *Server) Request(clientID int, req, body []byte) ([]byte, error) {
 			if len(s.sessionsFor(clientID)) == 0 {
 				return nil, errClientClose
 			}
+			// 事件驱动 + 短周期兜底：chan 可能在 main 之前挂上（此时 attach 没有
+			// owner 可查、不会 notifyChan），只等 chanReady 会错过它直到整次请求超时。
+			wait := time.Until(deadline)
+			if wait > 100*time.Millisecond {
+				wait = 100 * time.Millisecond
+			}
 			select {
 			case <-s.chanReady:
-			case <-time.After(time.Until(deadline)):
+			case <-time.After(wait):
 			}
 			continue
 		}
@@ -73,14 +81,14 @@ func (s *Server) Request(clientID int, req, body []byte) ([]byte, error) {
 			if sess.closed() || tried[sess] {
 				continue
 			}
-			logx.Debugf("客户端 %d 远端请求走 %v role=%s", clientID, sess.c.RemoteAddr(), sess.roleNow())
 			// 独占这条连接的读权：session 自己的读循环会和这里抢同一个 bufio，
 			// 不独占的话客户端的 01/响应帧会被 loop 抢走（表现为永远等不到确认）。
 			if !sess.takeN("req") {
-				// 被别的请求占着，歇一下再来，别空转。
-				time.Sleep(2 * time.Millisecond)
+				// 被别的请求占着（长请求/截图），歇一下再来，别 2ms 空转刷日志。
+				time.Sleep(20 * time.Millisecond)
 				continue
 			}
+			logx.Debugf("客户端 %d 远端请求走 %v role=%s", clientID, sess.c.RemoteAddr(), sess.roleNow())
 			// 第 73 轮实测（fakeclient 收到请求但**不回**）：
 			//   官方 8083 一直等到客户端连接断掉（-keep 20s → 22.5s 才返回），
 			//   然后按"空响应"处理（ls → {"items":null,"total":0}，cat → {"content":""}，

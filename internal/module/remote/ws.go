@@ -12,8 +12,9 @@ import (
 
 // wsPipe 把 WebSocket 消息流适配成 io.ReadWriter（终端/屏幕桥接用）。
 type wsPipe struct {
-	ws  *httpx.WS
-	buf bytes.Buffer
+	ws     *httpx.WS
+	buf    bytes.Buffer
+	binary bool // 屏幕流必须发 binary 帧（浏览器按 ArrayBuffer + pako 解压 JPEG）
 }
 
 func (p *wsPipe) Read(b []byte) (int, error) {
@@ -31,7 +32,11 @@ func (p *wsPipe) Read(b []byte) (int, error) {
 }
 
 func (p *wsPipe) Write(b []byte) (int, error) {
-	if err := p.ws.WriteMessage(0x1, b); err != nil {
+	op := byte(0x1)
+	if p.binary {
+		op = 0x2
+	}
+	if err := p.ws.WriteMessage(op, b); err != nil {
 		return 0, err
 	}
 	return len(b), nil
@@ -75,7 +80,7 @@ func (m *Module) serveWS(w http.ResponseWriter, r *http.Request, mode string) {
 		// 屏幕的参数帧 Host 是空串（终端是 "v"），抓包实录。
 		cfg.Host = ""
 	}
-	m.run.ServeStream(id, cfg, &wsPipe{ws: ws})
+	m.run.ServeStream(id, cfg, &wsPipe{ws: ws, binary: mode == "screen"})
 }
 
 // terminalShell 对应 /terminal/shell（Type=M）：在线时直接回 result=""。

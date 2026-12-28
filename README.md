@@ -233,7 +233,7 @@ python3 tools/compose_check.py --base https://127.0.0.1:18443 --redirect http://
 - **代码入口**：`main.go`（启动/路由装配）→ `internal/module/<模块>` → `internal/core`（协议与传输）。
 - **协议细节**：帧格式、握手、`main/chan` 存活模型、开流时序都在 [docs/ARCH.md](docs/ARCH.md)，字段怪癖在 [docs/API.md](docs/API.md)；改代码前建议先读对应章节。
 - **新增行为**：同时补充 `docs/API.md` / `docs/ROUNDS.md` 和对拍工具，避免偏离官方行为。
-- **运行时开关**：`VSSGEO`、`VSWAIT`、`VSPREOPEN`、`VSREQTIMEOUT`、`VSQUIRK`、`VSHELL_ASSETS`、`VSLOGROTATE_MB` 等见 [docs/DEPLOY.md](docs/DEPLOY.md)。
+- **运行时开关**：`VSSGEO`、`VSWAIT`、`VSOPENWAIT`、`VSRESPTIMEOUT`、`VSTUNWAITBUSY`、`VSPREOPEN`、`VSREQTIMEOUT`、`VSQUIRK`、`VSHELL_ASSETS`、`VSLOGROTATE_MB` 等见 [docs/DEPLOY.md](docs/DEPLOY.md)。高延迟/转发链路（如 Tailscale DERP）已默认放宽握手、开流、请求与 chan 复用超时。
 
 ## 已知限制
 

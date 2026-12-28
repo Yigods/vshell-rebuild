@@ -153,7 +153,10 @@ func (s *Server) roleTTL(role string) time.Duration {
 	// 会周期性地掉到 0（2→0→2→0），掉 0 的那几秒所有请求都报 `没有可用 chan`
 	// （第 55 轮 soak：1110 笔里失败 74 笔）。放到 30s 后并发连接恒为 2，
 	// 与官方实测的"恒定 2 条、0 失败"一致（363 笔里只剩 2 笔偶发）。
-	env, def := "VSDIE", 300*time.Second
+	// main 连接收到 role 后客户端不再发任何业务帧（只靠 TCP 保活），
+	// 原来 300s 读超时会把正常在线客户端每 5 分钟踢掉一次、断档 5~6 秒；
+	// 官方不会这么快踢。这里放到 1 小时，真正断线靠 TCP EOF/keepalive 检测。
+	env, def := "VSDIE", 3600*time.Second
 	if role == roleChan {
 		// 第 107 轮：chan 的读超时必须**大于 mux ping 超时**（10s × 61 = 610s）。
 		// 实测官方 chan 连接活了整整 610s（61 帧 00 一直发到 12:04:06，12:04:16
@@ -220,7 +223,16 @@ func (s *Server) resolve(sess *session, key string, ln *model.Listener) {
 	// chan"时就看这条日志有没有出现。
 	logx.Debugf("连接密钥命中 md5(VerifyKey) → 客户端 %d（role 待定）", c.Id)
 	s.mu.Lock()
-	s.ipOwner[c.Addr] = c.Id
+	if c.Addr != "" {
+		s.ipOwner[c.Addr] = c.Id
+	}
+	if sess.remoteIP != "" {
+		// main/chan 的后续连接只按对端 IP 归属；原来这里只记 c.Addr（客户端
+		// 首次连线的 LocalIP，常为空）导致 chan attach 时找不到 owner，只能
+		// 等下一次请求轮询才靠 sessionsFor 兜底，挂起的请求会白等到超时。
+		s.ipOwner[sess.remoteIP] = c.Id
+		s.clientIP[c.Id] = sess.remoteIP
+	}
 	s.mu.Unlock()
 	s.mark(c.VerifyKey, c.Id, true)
 	s.setDial(c.VerifyKey, c.Addr, ln)

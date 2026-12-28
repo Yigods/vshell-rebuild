@@ -546,6 +546,8 @@ func (s *session) handshake() error {
 	logx.Debugf("listener %d 握手 %v(密钥 %v)", s.ln.Id, s.hsDone.Sub(s.born).Round(time.Millisecond), got)
 	_ = c.SetReadDeadline(time.Time{})
 	if got {
+		// 低延迟链路在握手窗口内就拿到密钥，立刻归属；高延迟链路超时没拿到时
+		// 由 loop 的 dispatch 异步补收（见 dispatch 里的 32 位 hex 分支）。
 		s.srv.resolve(s, s.clientKey, s.ln)
 	}
 	return nil
@@ -738,6 +740,14 @@ func (s *session) roleNow() string {
 func (s *session) dispatch(pt []byte) error {
 	if err := s.roleFeed(pt); err != nil {
 		return err
+	}
+	// 高延迟链路上客户端密钥常在 sucs 之后才到（main 实测约一个 RTT），
+	// 不能再阻塞在 handshake 里（chan 连接根本不发密钥，阻塞会拖慢 role）。
+	// 在拿到 role 之前收到 32 位小写 hex 帧就当客户端密钥并立即 resolve。
+	if s.role == "" && s.clientKey == "" && len(pt) == 32 && isHex(string(pt)) {
+		s.clientKey = string(pt)
+		s.srv.resolve(s, s.clientKey, s.ln)
+		return nil
 	}
 	// 7 字节延迟帧：type(1) + streamID=0xffffffff + len(2)
 	if len(pt) == 7 && binary.LittleEndian.Uint32(pt[1:5]) == 0xffffffff {

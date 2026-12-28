@@ -479,3 +479,12 @@ host[32]   NUL 填充地址（服务端不校验，忽略）
 
 重建版实现要点：`serve()` 在创建 `session` 前用 `bufio.Reader.Peek(4)` 分流（前 4 字节匹配 `w64 `/`l64 ` 等前缀才接管，否则原样交给正常握手，不消费任何字节）；`internal/core/stage_test.go` 覆盖请求解析、模板、配置槽与 XOR；同一监听器配置下与官方 4.9.3 服务端响应 **5,105,152 字节逐字节一致**。
 
+## 高延迟链路（Tailscale DERP / 跨地域转发）
+
+协议对 RTT 敏感：客户端连接密钥可能在 `sucs` 后一个 RTT 才到，服务端在 `dispatch`
+里异步补收；开流确认默认等 10s（`VSOPENWAIT`），失败不换流号重试（`VSOPENTRY`），
+避免迟到的旧 `01` 错配新流。main 连接读空闲默认 1h（`VSDIE`），chan 仍 700s。
+请求等待可用 chan 默认 20s（`VSWAIT`）；响应阶段空闲超时 90s（`VSRESPTIMEOUT`）。
+`ServeStream` 的加密连接不做明文 coalesce；每条流只发一帧 07；读循环必须先读完
+已读帧头的载荷再交还读权。屏幕 WS 服务端→浏览器发 binary 帧（gzip JPEG）。
+

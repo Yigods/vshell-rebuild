@@ -101,18 +101,43 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 	// waitTunnelChan 只看 taken 就返回，take 在它之后才抢——中间有 TOCTOU：
 	// 两条并发流可能都过了 waitTunnelChan，抢输的那条原来直接 return（流莫名失败）。
 	// 改成在 VSTUNWAIT 的预算内循环"等 chan → 抢"，抢不到就再来一轮。
-	dlW := time.Now().Add(time.Duration(envMs("VSTUNWAIT", 300)) * time.Millisecond)
+	// 没有 chan 时保留 300ms 快失败（离线/刚断线）；如果 chan 存在但正被
+	// 另一条请求/流占用，高延迟下它通常 1~3s 内就释放，等 8s 比立刻 EOF
+	// 更符合真实使用（点开终端/屏幕时不再因为上一条文件请求占着而失败）。
+	// VSTUNWAIT（无 chan）与 VSTUNWAITBUSY（chan 被占）毫秒可覆盖。
+	waitShort := time.Duration(envMs("VSTUNWAIT", 300)) * time.Millisecond
+	waitBusy := time.Duration(envMs("VSTUNWAITBUSY", 8000)) * time.Millisecond
+	startW := time.Now()
 	var sess *session
-	for time.Now().Before(dlW) {
-		sess = s.waitTunnelChan(clientID, time.Until(dlW))
-		if sess == nil {
+	for {
+		busy := false
+		for _, ss := range s.channels(clientID) {
+			if ss.taken.Load() {
+				busy = true
+				break
+			}
+		}
+		budget := waitShort
+		if busy {
+			budget = waitBusy
+		}
+		remain := budget - time.Since(startW)
+		if remain <= 0 {
 			break
 		}
-		if sess.takeN("stream") {
+		slice := remain
+		if slice > 50*time.Millisecond {
+			slice = 50 * time.Millisecond
+		}
+		sess = s.waitTunnelChan(clientID, slice)
+		if sess != nil && sess.takeN("stream") {
 			break
 		}
 		sess = nil
-		time.Sleep(2 * time.Millisecond)
+		if !busy && time.Since(startW) >= waitShort {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if sess == nil {
 		logx.Debugf("隧道: 客户端 %d 没有可用的 chan（不等，直接放弃）", clientID)
@@ -128,7 +153,7 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 	defer sess.untake()
 
 	// 和文件请求一样：先陪客户端把 ping 交换做完（应答 00/08），再开流。
-	probe := 8 * time.Millisecond
+	probe := 1500 * time.Millisecond
 	if v := os.Getenv("VSPINGPROBE"); v != "" {
 		if n, e := strconv.Atoi(v); e == nil && n > 0 {
 			probe = time.Duration(n) * time.Microsecond
@@ -178,9 +203,25 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 	// peerGone：客户端先关流时由读循环置位，写协程就不要再补一个 07
 	// （官方实测：客户端 07 → 服务端 07 只隔 0.4ms，正好一条）。
 	var peerGone atomic.Bool
+	var closeSent atomic.Bool
+	// 一条流只发一次 07：用户侧断开时写协程和主循环原来都会补 07，客户端收到
+	// 同一流两帧 07 后不再响应后续 06（高延迟下复现：屏幕 WS 关闭后下一条文件
+	// 请求等 10s 开流确认超时，chan 被判死）。
+	closeStream := func() {
+		if closeSent.CompareAndSwap(false, true) {
+			_ = sess.ctl(ctlClose, ch, nil)
+		}
+	}
 	// 用户 → 客户端：切成 4081 一片的裸数据帧。
 	go func() {
 		defer close(done)
+		// 写协程无论是用户侧 EOF 还是发送失败退出，只要客户端还没主动关流，
+		// 就补且只补一帧 07（closeStream 用 CAS 保证唯一）。
+		defer func() {
+			if !peerGone.Load() {
+				closeStream()
+			}
+		}()
 		buf := make([]byte, chanChunk)
 		for {
 			n, err := rw.Read(buf)
@@ -190,9 +231,6 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 				}
 			}
 			if err != nil {
-				if !peerGone.Load() {
-					_ = sess.ctl(ctlClose, ch, nil)
-				}
 				return
 			}
 		}
@@ -208,7 +246,6 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 		// 所以读客户端这边改成 200ms 短超时轮询 done，而不是一次阻塞 2 分钟。
 		select {
 		case <-done:
-			_ = sess.ctl(ctlClose, ch, nil)
 			return
 		default:
 		}
@@ -229,8 +266,39 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 		}
 		if len(pt) == 7 && (pt[0] == ctlRespData || pt[0] == ctlReqData) {
 			n := binary.LittleEndian.Uint16(pt[5:7])
-			frame, err := sess.rd()
-			if err != nil || int(n) != len(frame) {
+			// 已经读掉 7 字节帧头，就必须把载荷整帧读完才能把读权交回 loop：
+			// 否则用户侧（WS）断开时正好卡在 200ms 超时，loop 会把剩下的裸载荷
+			// 当成新的控制帧头喂给 roleFeed，直接 `role: bad frame` 把 chan 打死
+			// （高延迟下 4085 字节载荷常晚于 200ms 到达，实测屏幕流断开后必现）。
+			var frame []byte
+			var doneAt time.Time
+			for {
+				var e error
+				frame, e = sess.rd()
+				if e == nil {
+					break
+				}
+				var ne net.Error
+				if errors.As(e, &ne) && ne.Timeout() {
+					if doneAt.IsZero() {
+						select {
+						case <-done:
+							doneAt = time.Now()
+						default:
+						}
+					} else if time.Since(doneAt) > 3*time.Second {
+						// 半帧悬着无法安全交还读权：断开整条 chan 让客户端重连。
+						_ = sess.c.Close()
+						return
+					}
+					_ = sess.c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+					continue
+				}
+				closeStream()
+				_ = sess.c.Close()
+				return
+			}
+			if int(n) != len(frame) {
 				continue
 			}
 			// 合并已经到达的后续帧再写一次：官方是 io.Copy 那种大缓冲写法，
@@ -244,30 +312,32 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 			last := pt[0] == ctlReqData
 			// 先等最多 2ms 看下一帧是否紧跟着到（官方是 io.Copy 大缓冲，
 			// 两帧挨得近就被合成一条 WS 消息；实测客户端两帧相距 0.1~1ms）。
-			if sess.r.Buffered() < 7 && !(sess.fr != nil && sess.fr.pending()) {
-				_ = sess.c.SetReadDeadline(time.Now().Add(time.Duration(envMs("VSCOALESCE", 2)) * time.Millisecond))
-				_, _ = sess.r.Peek(7)
-			}
-			_ = sess.c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-			for len(data) < 32<<10 && sess.r.Buffered() >= 7 {
-				hdr, err := sess.r.Peek(7)
-				if err != nil || (hdr[0] != ctlRespData && hdr[0] != ctlReqData) ||
-					binary.LittleEndian.Uint32(hdr[1:5]) != ch {
-					break
+			if sess.cd != nil && sess.cd.plain {
+				if sess.r.Buffered() < 7 && !(sess.fr != nil && sess.fr.pending()) {
+					_ = sess.c.SetReadDeadline(time.Now().Add(time.Duration(envMs("VSCOALESCE", 2)) * time.Millisecond))
+					_, _ = sess.r.Peek(7)
 				}
-				n2 := int(binary.LittleEndian.Uint16(hdr[5:7]))
-				if sess.r.Buffered() < 7+n2 {
-					break // 后一帧还没到齐，留给下一轮，别把这 7 字节吃掉
-				}
-				_, _ = sess.r.Discard(7)
-				more := make([]byte, n2)
-				if _, err := io.ReadFull(sess.r, more); err != nil {
-					break
-				}
-				data = append(data, more...)
-				recv += uint32(n2)
-				if hdr[0] == ctlReqData {
-					last = true
+				_ = sess.c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+				for len(data) < 32<<10 && sess.r.Buffered() >= 7 {
+					hdr, err := sess.r.Peek(7)
+					if err != nil || (hdr[0] != ctlRespData && hdr[0] != ctlReqData) ||
+						binary.LittleEndian.Uint32(hdr[1:5]) != ch {
+						break
+					}
+					n2 := int(binary.LittleEndian.Uint16(hdr[5:7]))
+					if sess.r.Buffered() < 7+n2 {
+						break // 后一帧还没到齐，留给下一轮，别把这 7 字节吃掉
+					}
+					_, _ = sess.r.Discard(7)
+					more := make([]byte, n2)
+					if _, err := io.ReadFull(sess.r, more); err != nil {
+						break
+					}
+					data = append(data, more...)
+					recv += uint32(n2)
+					if hdr[0] == ctlReqData {
+						last = true
+					}
 				}
 			}
 			pending = append(pending, data...)
@@ -278,7 +348,7 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 				continue
 			}
 			if _, err := rw.Write(pending); err != nil {
-				_ = sess.ctl(ctlClose, ch, nil)
+				closeStream()
 				select {
 				case <-done:
 				case <-time.After(50 * time.Millisecond):
@@ -297,7 +367,7 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 			// 官方实测（抓包 sc1）：C 07 @2326.8ms → S 07 @2327.2ms → WS 立刻 EOF(1ms)。
 			// 这里**必须**直接返回：用户侧（WebSocket）不会自己关，"<-done" 会一直等下去。
 			peerGone.Store(true)
-			_ = sess.ctl(ctlClose, ch, nil)
+			closeStream()
 			return
 		}
 		if len(pt) == 7 && binary.LittleEndian.Uint32(pt[1:5]) == 0xffffffff {

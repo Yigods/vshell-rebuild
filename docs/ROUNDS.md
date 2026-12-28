@@ -6530,3 +6530,109 @@ listener 1 读版本帧失败: frame too large: 540292727   # 0x20343677 = "w64 
   `taskkill /F /IM win_remote_stage2.exe` + `/api/client/dellist` 清理，客户端列表归零。
 - 说明：Windows 上 stage 从启动到上线实测约 55 秒（stage loader 下载 5.1MB 后在内存中
   解密并启动完整客户端），使用时应等待 1 分钟左右再刷新。
+
+---
+
+## 138 轮：高延迟 Tailscale 链路下 Windows 真机全功能故障定位与修复
+
+### 1. 现象
+
+用户反馈 Windows stage 客户端「屏幕截图、文件管理等等几乎很多功能都有问题」。实测
+Tailscale 经 DERP 中继（RTT ~370ms，且会时段性抖动/丢包）时：
+
+- `/api/screenshot/get`、`/api/file/*`、`/api/terminal/shell` 全部在 ~10s 左右返回
+  `connection error`；日志里 `流 N 等开流确认失败(第 1 次): i/o timeout` ×3，随后
+  `read tcp ... i/o timeout`；`listener 1 连接结束 role=main 时长=5m0.391s ... i/o timeout`。
+- 文件请求偶尔恢复后，截图/大文件卡死；日志里 `流 1 收帧 7 字节 0401000000f5`
+  重复到 46 片（191996 窗口边界）后不再有下一片。
+- 终端/屏幕 WebSocket：终端无输出或输出被服务端当文本帧发错；屏幕浏览器收不到画面
+  （服务端把压缩帧发了 text 帧，浏览器 `binaryType=arraybuffer` 收不到可 inflate 的数据）。
+- 屏幕流关闭后下一条文件请求等 10s 开流确认超时、整条 chan 被判死。
+
+### 2. 根因
+
+原实现按「本地/直连 <10ms」假设写死了多处超时和协议细节，高延迟 + 丢包下全部暴露：
+
+1. **握手只等 65ms 读取客户端密钥**：RTT>65ms 时拿不到，原代码只有 `got` 为真才
+   `resolve()`，客户端归属一直为空 → main/chan attach 时找不到 owner，请求挂到超时。
+2. **开流确认只等 300ms、失败换流号重试 3 次**：RTT 370ms 时第 1 次必超时；换新流号后
+   客户端迟到的旧 `01` 被 `waitOpen` 错当成新流确认（不校验流号），流状态错位；连续
+   3 次后整条 chan 被判死。
+3. **main 连接 300s 读超时**：每 5 分钟把正常在线的客户端踢下线一次，重连要 5~6s，
+   期间所有请求都报 connection error。
+4. **请求/响应/等 ping/等 chan 超时全部偏短**：`VSWAIT=3s`、`waitAck=3s`、
+   `VSPINGPROBE=8ms`、`VSTUNWAIT=300ms`；且 Request 只等 `chanReady` 事件，chan 在
+   main 之前挂上时没有 owner 不触发通知，只能干等到整次请求超时。
+5. **大响应 ACK 少算 7 字节**：客户端流控按「首片 4 字节长度 + `->|` + 数据 + `|<-`」
+   整帧计已发；原来 `recv += len(data)` 只算内容，截图上到 46×4085=191996 窗口边界
+   后客户端认为还有 7 字节未确认，永远停住。
+6. **屏幕流加密帧被当成 kcp 明文做原始 coalesce**：`ServeStream` 的合并逻辑直接
+   `sess.r.Peek(7)/Discard` 读原始字节，加密 TCP/WS 下拿到的是密文帧头，偶发误判会
+   吞掉/错位数据（屏幕 gzip 流解压报 `invalid distance too far back`）；且只应在
+   `codec.plain` 模式启用。
+7. **用户侧断开时读循环可能留下未读的 4085 字节载荷**：`ServeStream` 只检查 200ms
+   读超时后就 `<-done` 返回，已消费了 7 字节帧头却没读完载荷；loop 重新接管后把
+   裸载荷当成控制头喂给 `roleFeed`，直接 `role: bad frame` 把 chan 打死。
+8. **同一条流发了两帧 07**：用户侧 WS 关闭时写协程和主循环都会补 `07`；客户端收到
+   重复关闭后不再响应后续 `06`，下一条文件/终端请求等待开流确认超时、chan 被判死。
+9. **屏幕 WebSocket 帧类型错误**：浏览器 `screen/ws` 设 `binaryType="arraybuffer"`，
+   回调里用 pako.inflate 解压客户端发来的 gzip JPEG；服务端用 text 帧（0x1）写出，
+   浏览器拿到字符串无法 inflate。`wsPipe` 增加 `binary` 标志，screen 发 0x2。
+
+### 3. 修复（`internal/core` + `internal/module/remote/ws.go`）
+
+- `proto.go`：握手拿到密钥立即 `resolve()`；拿不到不再阻塞，`dispatch` 在拿到 role 前
+  收到 32 位 hex 帧时异步补做 `resolve()`。
+- `registry.go`：`resolve()` 同时记录 `session.remoteIP → clientID`，main/chan 后续
+  连接按 IP 立即归属；main `roleTTL` 300s → 3600s。
+- `chan.go`：`waitOpen` 默认 10s（`VSOPENWAIT` ms 可覆盖）、严格校验流号、忽略迟到
+  其它流帧；开流失败默认不换流号重试（`VSOPENTRY` 可恢复），失败返回 `errDeadChan`
+  让 Request 丢弃坏 chan；`waitAck` 3s→15s；`VSPINGPROBE` 默认 8ms→1500ms；
+  `recv += uint32(len(frame))` 按整帧计 ACK；响应循环每轮 90s 空闲超时
+  （`VSRESPTIMEOUT` 秒）避免卡死流永久占 chan。
+- `remote.go`：`VSWAIT` 默认 3s→20s；无 chan 时等待 `chanReady` 或 100ms 兜底
+  轮询（修复 chan 先于 main attach 漏通知）；take 冲突从 2ms 退避到 20ms 且成功
+  后才打日志。
+- `tunnel.go`：无 chan 快失败仍 300ms（`VSTUNWAIT`），chan 被占时最多等 8s
+  （`VSTUNWAITBUSY`）；ping 探测 1500ms；`ServeStream` 读帧成对消费（已读 7B 头
+  必须读完载荷，用户侧断开后最多等 3s 否则关 chan 重连）；原始 coalesce 只在
+  `codec.plain` 启用；`closeStream` 用 CAS 保证每条流只发一次 07；写协程退出统一
+  补 07；用户侧断开 `<-done` 不再重复发送。
+- `ws.go`：`wsPipe.binary`，screen 流使用 binary WebSocket 帧。
+
+### 4. Windows 11 真机（Tailscale DERP，RTT ~370ms）回归
+
+- 文件：mkdir/touch/edit/cat（HELLO_中文、300KB 大文件）/ls C:\、D:\、mv/
+  modifytime/rm/rmlist/getdisk/upload（multipart 中文）/downloadtoserver/
+  downloadtobrowser/getdownloadper 全部通过；300KB cat 跨 192KB 窗口完整校验一致。
+- 终端：`/api/terminal/shell` code=0；`/api/terminal/ws` 交互式 `whoami` 返回
+  `yigod\27814`，发送 `{"type":"10"}` + 关 WS 后立即 `ls` 成功（chan 未被 07/半帧
+  打死）。
+- 截图：`GET /api/screenshot/get?id=3&quality=small` 返回 base64 JPEG（271272 字符、
+  解码以 `FF D8` 开头），跨窗口 ACK 修复后完整收全；高延迟丢包时传输可达 2~3 分钟，
+  前端截图超时 120s 会先报超时（客户端屏幕捕获本身也可能耗时 30~120s）。
+- 屏幕：`/api/screen/ws` 收到 binary 帧，gzip 解压 194715/220731 字节均为合法 JPEG，
+  浏览器 pako.inflate 校验通过；关闭 WS 后 2s 内文件 `ls` 正常。
+- 隧道：tcp 转发到 Windows 22 返回 `SSH-2.0-OpenSSH_for_Windows_9.5`；socks5
+  CONNECT 同目标返回 greeting + CONNECT 成功 + banner；http 代理 CONNECT 返回
+  `HTTP/1.1 200 Connection established` + banner；udp 转发用同网络命名空间 Go 客户端
+  回显 `UDP-TUN-GO-OK`。
+- `wget`：请求成功发出，目标机因系统 HTTP 代理返回 `Bad Gateway`（环境代理问题，
+  非协议问题）；`getdisk` 仍按官方行为固定返回 `/`（Windows 上 `ls /` 与 `ls C:\`
+  等价列出 C 盘，D 盘可用 `ls D:\`）。
+
+### 5. 环境变量与默认值更新
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `VSOPENWAIT` | 10000 ms | 等客户端 01 开流确认 |
+| `VSOPENTRY` | 1 | 06 重试次数（默认不换流号重试） |
+| `VSWAIT` | 20 s | Request 等可用 chan |
+| `VSRESPTIMEOUT` | 90 s | 响应阶段每帧空闲超时 |
+| `VSPINGPROBE` | 1500 ms | 等 ping 交换（µs 覆盖） |
+| `VSTUNWAIT` / `VSTUNWAITBUSY` | 300 ms / 8000 ms | 无 chan / chan 被占等待 |
+| `VSDIE` | 3600 s | main 连接读空闲超时（chan 仍 700s） |
+
+`go test ./...`、`go vet ./...` 全过；最终镜像重新构建部署（移除临时调试 env），
+`/api/listener/start` 后 Windows 客户端约 7s 上线，文件/终端/隧道/截图复测通过。
+

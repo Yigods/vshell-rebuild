@@ -72,7 +72,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now vshell
 
 环境变量（测试/调优开关，默认值即生产行为）：
 - `VSSGEO=0`：关闭每条握手的百度 IP 归属地查询（离线部署加速；官方在线会查，离线默认 5s 超时拖慢握手）；
-- `VSWAIT`（默认 3s）：无 chan 时请求等待；`VSROLEWAIT`（1.5s）；`VSCONFD`（10ms）；`VSPING/VSPINGGAP/VSCONFONE/VSCONFCLOSE/VSSUCS/VSOPENACK/VSOPENWAIT/...`：协议时序实验档，细节见 `internal/core` 注释与 `docs/ROUNDS.md`；
+- `VSWAIT`（默认 20s）：无 chan 时请求等待；`VSOPENWAIT`（10s）、`VSRESPTIMEOUT`（90s）、`VSTUNWAITBUSY`（8s）：高延迟链路超时；`VSROLEWAIT`（1.5s）；`VSCONFD`（10ms）；`VSPING/VSPINGGAP/VSCONFONE/VSCONFCLOSE/VSSUCS/VSOPENACK/VSOPENWAIT/...`：协议时序实验档，细节见 `internal/core` 注释与 `docs/ROUNDS.md`；
 - `VSQUIRK=udp5`：复刻官方 socks5 udp5 越界 exit 2（默认安全防御，不崩）；
 - `VSHELL_ASSETS`：自定义载荷资产目录；`VSKCPLOG`/`VSKCPHDRACK`/`SESSDUMP`/`VSFRAMEDUMP` 调试用。
 
@@ -167,7 +167,12 @@ VSHELL_WEB=http://127.0.0.1:28083 VSHELL_TUN_PORT=28090 python3 tools/docker_e2e
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `VSSGEO` | 开启 | `0` 关闭握手时百度 IP 归属地查询（离线/内网加速） |
-| `VSWAIT` | `3` | 无可用 chan 时请求等待秒数（`0` 表示只扫一遍立即返回 connection error） |
+| `VSWAIT` | `20` | 无可用 chan 时请求等待秒数（`0` 表示只扫一遍立即返回 connection error）；高延迟链路默认给重连留足时间 |
+| `VSOPENWAIT` | `10000` | 等客户端 `01` 开流确认的毫秒数（高延迟/转发链路适当加大） |
+| `VSOPENTRY` | `1` | `06` 重试次数；默认只发一次，避免换流号后迟到的旧 `01` 错配新流 |
+| `VSRESPTIMEOUT` | `90` | 响应阶段每帧空闲超时秒数；超时释放被卡住的 chan |
+| `VSTUNWAIT` / `VSTUNWAITBUSY` | `300` / `8000` | 隧道/终端/屏幕无 chan 快失败毫秒 / chan 被占用时最长等待毫秒 |
+| `VSDIE` | `3600` | main 连接读空闲超时秒数（chan 仍为 700s） |
 | `VSPREOPEN` | 沿用实现默认 | 预开流档位（`always`/`1`/`2`/`post`；默认不预开额外流，按官方 06→01 流程） |
 | `VSROLEWAIT` | `1500` | 等客户端 role 帧毫秒数 |
 | `VSREQTIMEOUT` | 不额外限制 | 流请求 socket 读超时秒数 |
@@ -189,7 +194,7 @@ VSHELL_WEB=http://127.0.0.1:28083 VSHELL_TUN_PORT=28090 python3 tools/docker_e2e
 | `VSSUCS` | `0` | sucs 前额外等待毫秒 |
 | `VSSUCSSTR` | `sucs` | 覆盖 sucs 字符串（实验用） |
 | `VSROLE...`/`VSOPENACK`/`VSOPENWAIT`/`VSPREUSE`/`VSPREACK` | 开 / 内部值 | 开流 06→05→01 顺序与控制帧开关 |
-| `VSPING` / `VSPINGGAP` / `VSPINGTICK` / `VSPINGPROBE` | 官方档 / 内部值 | chan ping-pong 顺序、间隔、ticker、探测时长 |
+| `VSPING` / `VSPINGGAP` / `VSPINGTICK` / `VSPINGPROBE` | 官方档 / 内部值 / `1500ms` | chan ping-pong 顺序、间隔、ticker、探测时长（`VSPINGPROBE` 以微秒覆盖，默认 1500ms） |
 | `VSPIPE` / `VSSHOT` / `VSDOUBLE` / `VSREQSPLIT` | 关 | 合并写、连发 06、补发 03、请求拆包等实验档 |
 | `VSFRAMESPLIT` / `VSSEGGAP` | 关 / `0` | 帧头载荷拆写 / 间隔微秒 |
 | `VSNONCEDIR` | `1` | `0` 时关闭 nonce 方向位 |
@@ -198,7 +203,7 @@ VSHELL_WEB=http://127.0.0.1:28083 VSHELL_TUN_PORT=28090 python3 tools/docker_e2e
 | `VSNAGLE` | 关 | `1` 打开 TCP Nagle（复现代理合包） |
 | `VSONMAIN` | 关 | `1` 远端请求走 main 连接（实验） |
 | `VSDIALSUCS` | `1000` | 主动拨号握手等 sucs 毫秒 |
-| `VSTUNBUSY` / `VSTUNWAIT` / `VSTUNDELAY` / `VSTUNPING` / `VSTICK` / `VSTICKGAP` / `VSWLAT` / `VSCOALESCE` | 内部生产值 | 隧道流等待/延迟/合包等时序实验档 |
+| `VSTUNBUSY` / `VSTUNWAIT` / `VSTUNWAITBUSY` / `VSTUNDELAY` / `VSTUNPING` / `VSTICK` / `VSTICKGAP` / `VSWLAT` / `VSCOALESCE` / `VSRESPTIMEOUT` | 内部生产值 | 隧道流等待/延迟/合包等时序实验档（加密连接不做明文 coalesce） |
 | `VSBATSTART` / `VSBATSTEP` / `VSBATN` / `VSBATWAIT` | `320` / `12` / `16` / 内部 | `VSSHOT=2` 连发 06 的起始/步长/数量/等待 |
 | `VSEchoVkey` | 关 | `1` conf 密钥等于 `md5(listener.Vkey)` 时回显 listener vkey |
 | `SESSDUMP` / `VSFRAMEDUMP` / `VSKCPLOG` | 空/关 | 抓包/帧明文调试输出（勿在生产开启） |
