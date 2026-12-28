@@ -35,7 +35,6 @@
 | `internal/module/setting` | 系统设置读写（钉钉/企业微信配置即时生效） |
 | `internal/module/dashboard` | `/api/dashboard/info`（CPU/内存/磁盘/连接计数） |
 | `internal/module/remote` | 数据面：file/terminal/screenshot/install/oss/upload + WebSocket 桥 |
-| `internal/module/batch` | 多主机批量控制（非官方扩展）：目标筛选、并发终端流执行、输出汇总、确认与攻击命令护栏 |
 | `internal/module/webui` | 内嵌前端静态资源 + basic auth + `/app.config.js` |
 | `internal/stats` | 进程内计数（tcpC/udpCount/socks5Count）、令牌桶 Rate |
 
