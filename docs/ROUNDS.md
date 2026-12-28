@@ -6636,3 +6636,61 @@ Tailscale 经 DERP 中继（RTT ~370ms，且会时段性抖动/丢包）时：
 `go test ./...`、`go vet ./...` 全过；最终镜像重新构建部署（移除临时调试 env），
 `/api/listener/start` 后 Windows 客户端约 7s 上线，文件/终端/隧道/截图复测通过。
 
+---
+
+## 139 轮：多主机批量控制（Windows/Linux 并发执行）+ 安全护栏
+
+### 1. 需求与边界
+
+用户希望基于现有 VShell 数据面增加「多主机批量控制」：同时选中多台 Windows/Linux
+客户端执行命令并汇总结果，用于受控安全实验编排。批量控制属于合法的多主机运维/实验
+编排能力，但**不实现也不提供 DDoS/洪水攻击能力**：批量入口显式拒绝明显的攻击/泛洪类
+命令（`ddos`/`hping3`/`slowloris`/`loic`/`--flood`/`flood` 等）与 fork bomb；任何实验
+都应在已授权、网络隔离的受控环境中进行，护栏不能替代实验环境的隔离与授权管理。
+
+### 2. 实现
+
+- 新增包 `internal/module/batch`：
+  - `batch.go`：`/api/batch/clients`（主机清单，实时 `online`/`has_chan`）与
+    `/api/batch/exec`（批量执行）。目标支持显式 `ids` 或 `filter{os,host,remark,search,includeOffline}`；
+    限制最多 128 台、并发 1..32、每台超时 1..600s、命令 ≤16KB；必须 `confirm=true`；
+    每台结果包含 `status/exit_code/output/error/elapsed_ms/truncated`，汇总
+    `success/failed/timeout/offline`，并写审计日志（命令截断 160 字符）。
+  - `exec.go`：通过 `core.ServeStream` 为每台主机独立开 `terminal` 流；`batchRW`
+    适配器把执行命令写入终端、收集原始 PTY 输出；随机哨兵
+    `__VSB_<hex>_S` / `__VSB_<hex>_E` + `%errorlevel%`（Windows cmd）/ `$?`（POSIX sh）
+    解析退出码；`stripANSI` 清理 ESC/CSI/OSC 与 PTY 控制字符，清理命令回显/提示符；
+    单机超时或流提前关闭时关闭该流并保留部分输出，完成/超时后释放 chan，不影响其它主机；
+    原始捕获上限 1MB（超限保留尾部用于哨兵解析并置 `truncated`），返回输出截断到 64KB。
+  - 安全护栏 `checkBatchCommand` 拦截攻击/泛洪类命令与 fork bomb；`confirm=true` 强制确认。
+- Web 控制台 `ui/batch.html`（内嵌静态资源，不依赖外部 CDN）：登录获取 JWT、主机表筛选/
+  勾选/全选在线、命令文本域、超时/并发/Shell 模式、授权复选框、结果卡片按主机展示
+  状态/退出码/耗时/输出；API 均走现有 JWT 鉴权（开启 Basic Auth 时先经过 Basic 认证）。
+- CLI `tools/batch_ctl.py`：`list` 与 `exec` 子命令，支持 `--id`/`--os`/`--remark`/`--host`/
+  `--search`、`--timeout`/`--concurrency`/`--shell`、`--yes` 显式确认、`--json`。
+- `main.go` 注册 `batch.New(st, au, run)`；`docs/API.md`、`docs/ARCH.md`、`README.md` 增补说明。
+
+### 3. 验证
+
+- 单元测试（`internal/module/batch/batch_test.go`）：攻击命令拦截/正常命令放行、
+  Windows/POSIX wrapper 逐字节、ANSI/OSC 与 Windows 中文终端输出解析、非零退出码、
+  多行命令、部分输出、UTF-8 截断；`go vet ./...`、`go test ./...` 全过。
+- 真实 Windows 11 客户端（#3 Yigod）：
+  - `/api/batch/clients` 返回 `windows_amd64` 在线且 `has_chan=true`；
+  - `hostname` → `Yigod`，exit=0，~232ms；`echo BATCH_OK` 正常；
+  - 非零退出 `cmd /c exit 3` → `status=failed, exit_code=3`；
+  - 多行命令、120 行循环输出正常；2s 超时 `ping` 返回 `status=timeout` 且下一条命令
+    立即恢复；确认缺失/空命令/超时越界/DDoS 命令/`slowloris`/`flood` 全部被拒。
+- 真实 Linux 客户端：用临时监听器 #2 + `/api/download/stageless?arch=linux_amd64` 在
+  `deploy_default` 网络的 `golang:1.26-alpine` 容器运行官方 stageless 客户端（#5
+  `linux_amd64` 在线）：
+  - Windows #3 + Linux #5 同时 `echo BATCH_OK`：`total=2 success=2`，0.23s 完成，
+    两台分别输出 `BATCH_OK`；
+  - `filter.os=windows/linux` 分别只命中 #3/#5；Linux `uname -s && id -un` 输出
+    `Linux`/`root`；Windows `ver` 输出正确版本；
+  - Linux `sleep 5` 超时 2s → `timeout`，随后 `echo AFTER_TIMEOUT` 成功；
+  - `seq 1 20000` 输出 `truncated=true` 且长度恰为 65536；Linux 多行命令 `AAA`/`BBB` 正常；
+  - 混合不存在 id 返回 `not_found`；停止容器后未及时刷新为离线的主机返回 `no_chan`
+    而不是卡死或误执行；
+  - 临时测试容器、客户端 #5、监听器 #2 已全部清理，线上恢复只剩监听器 #1 与 Windows #3。
+- `/batch.html` 在 Basic Auth 下返回 200，内联 JS 通过 `node --check`。

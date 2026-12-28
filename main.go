@@ -44,6 +44,7 @@ import (
 	"vshell/rebuild/internal/httpx"
 	"vshell/rebuild/internal/lic"
 	"vshell/rebuild/internal/logx"
+	"vshell/rebuild/internal/module/batch"
 	"vshell/rebuild/internal/module/client"
 	"vshell/rebuild/internal/module/dashboard"
 	"vshell/rebuild/internal/module/download"
@@ -170,6 +171,7 @@ func run(confDir, dbPath, port, ip, plugins, uiDir string, dev bool) error {
 		setting.New(cfg, au),
 		dashboard.New(st, au, cfg, info, run, lic.Version),
 		remote.New(au, run),
+		batch.New(st, au, run),
 	}
 
 	mux := http.NewServeMux()

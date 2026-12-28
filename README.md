@@ -30,6 +30,7 @@
 |---|---|
 | **管理面** | 登录鉴权（JWT + Basic Auth）、用户、客户端、监听器、隧道、插件、系统设置、仪表盘、内嵌 Web UI |
 | **数据面** | 文件管理（ls/disk/cat/rm/rmlist/mv/mkdir/touch/modifytime/wget/edit/upload/download/OSS 中转）、终端（shell / ws）、截图、安装、插件上传与执行（runner）、WebSocket 桥 |
+| **批量控制** | 多主机并发命令执行（Windows/Linux）：主机筛选、`ids`/`filter` 选择、独立超时/并发/输出截断、逐机退出码与输出汇总、显式确认与 DDoS/泛洪命令护栏；独立控制台 `/batch.html` 与 CLI `tools/batch_ctl.py` |
 | **传输层** | `tcp` / `ws` / `wss` / `kcp` / `dns` / `doh` / `dot` / `oss`；支持服务端主动拨号反连（tcp/ws/kcp，含 ebpf 标记连接与 proxy） |
 | **隧道** | `tcp` / `udp` / `socks5`（CONNECT / BIND / UDP ASSOCIATE）/ HTTP 代理 |
 | **载荷生成** | 基于 `_assets` 模板生成 stage / stageless / shellcode / DLL 等载荷，按 arch 与配置改写，产物与官方对齐；服务端支持 stage loader 下发协议（magic 请求 → shellcode/stageless 模板 + 配置槽 + XOR 0x99） |

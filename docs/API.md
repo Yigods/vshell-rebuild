@@ -53,6 +53,8 @@
 | remote | `/api/terminal/shell` |
 | remote | `/api/terminal/ws` |
 | remote | `/api/screen/ws` |
+| batch | `/api/batch/clients` |
+| batch | `/api/batch/exec` |
 | runner | `/api/runner/list` |
 | runner | `/api/runner/upload` |
 | runner | `/api/runner/runplugin` |
@@ -139,3 +141,40 @@
 - `Rate.PyZh_GL`：客户端令牌桶余量，新客户端满值 `(RateLimit?:16384)*1024`，被服务过一次后为 0 不再回填。
 - `dashboard/info`：`virtual_mem = round((Total-Free-Buffers-Cached-SReclaimable)/Total*100)`（**不加 Shmem**）；`cpu` 非阻塞采样首次 0；`disk` 取工作目录文件系统；`tcp` = `/proc/net/tcp{,6}` ESTABLISHED 行数；`tcpC/udpCount/socks5Count` 为进程内累计。
 - 通知：conf 登记置 pending，第一条 main 挂上消费并异步发送（先钉钉后微信，串行）；通知客户端**不校验 TLS 证书**；正文模板见 `internal/core/notify.go`，不转义。
+
+
+## 多主机批量控制（batch，扩展接口）
+
+> 这是重建版新增的非官方扩展接口，仅面向已授权的受控主机与实验环境。
+> 它只基于已接入的客户端执行命令，**不提供任何 DDoS/流量攻击能力**，并在入口拦截明显的
+> 攻击/泛洪类命令；批量执行必须显式传 `confirm:true`，默认并发 8、每台超时 60s、最多 128 台。
+
+- `POST /api/batch/clients`：返回主机清单（实时在线与 chan 状态）。
+  请求 JSON 可选 `{"search":"","os":"windows|linux|darwin"}`；`result.items[]` 字段为
+  `id/hostname/os/remark/addr/location/username/online/has_chan`，另有 `total`、`online_count`。
+- `POST /api/batch/exec`：在选中主机上并发执行一条命令。
+
+```json
+{
+  "ids": [3, 5],
+  "filter": {"os": "linux", "remark": "lab", "host": "", "search": "", "includeOffline": false},
+  "command": "hostname",
+  "timeout": 60,
+  "concurrency": 8,
+  "confirm": true,
+  "shell": "auto"
+}
+```
+
+- `ids` 与 `filter` 二选一（`ids` 优先）；`shell` 可为 `auto`（按 `OsName` 自动选择 Windows cmd / POSIX sh）、
+  `windows`、`posix`。`confirm` 必须显式为 `true`。
+- 执行方式：对每台在线主机开一条终端流，发送开始/结束哨兵标记命令并读取退出码与输出；
+  单机超时或流关闭会关闭该流，不阻塞其它主机。
+- `result` 包含 `task_id/command/started_at/finished_at/elapsed_ms/total/success/failed/timeout/offline/results[]`；
+  每条结果字段：`client_id/hostname/os/remark/status/exit_code/output/error/elapsed_ms/truncated`。
+  `status` 取值：`success`、`failed`、`timeout`、`offline`、`no_chan`、`not_found`。
+  输出超过 64KB 会截断并置 `truncated=true`；命令与成功/失败/超时/离线计数会写入服务端日志。
+- 安全护栏：拒绝包含 `ddos`、`hping3`、`slowloris`、`loic`、`--flood`、`flood` 等流量攻击/泛洪特征
+  以及 fork bomb 的命令；该护栏用于防误用，不能替代受控实验环境的网络隔离与授权流程。
+- 独立的静态控制台页面：`<base>/batch.html`（需先通过现有 Web 登录拿到 JWT；若开启 Basic Auth 会先弹出 Basic 认证）。
+- 命令行工具：`tools/batch_ctl.py list` / `tools/batch_ctl.py exec --id 3 --id 5 --command "hostname" --yes`。
