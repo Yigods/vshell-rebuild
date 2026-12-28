@@ -32,7 +32,7 @@
 | **数据面** | 文件管理（ls/disk/cat/rm/rmlist/mv/mkdir/touch/modifytime/wget/edit/upload/download/OSS 中转）、终端（shell / ws）、截图、安装、插件上传与执行（runner）、WebSocket 桥 |
 | **传输层** | `tcp` / `ws` / `wss` / `kcp` / `dns` / `doh` / `dot` / `oss`；支持服务端主动拨号反连（tcp/ws/kcp，含 ebpf 标记连接与 proxy） |
 | **隧道** | `tcp` / `udp` / `socks5`（CONNECT / BIND / UDP ASSOCIATE）/ HTTP 代理 |
-| **载荷生成** | 基于 `_assets` 模板生成 stage / stageless / shellcode / DLL 等载荷，按 arch 与配置改写，产物与官方对齐 |
+| **载荷生成** | 基于 `_assets` 模板生成 stage / stageless / shellcode / DLL 等载荷，按 arch 与配置改写，产物与官方对齐；服务端支持 stage loader 下发协议（magic 请求 → shellcode/stageless 模板 + 配置槽 + XOR 0x99） |
 | **部署** | 多阶段 Dockerfile（非 root uid 10001）、Compose（服务端 + Go TLS 反代 + 健康检查 + 日志轮转 + 命名卷）、systemd、备份/恢复/升级 |
 | **质量保障** | 30+ 差分对拍/回归工具、真官方客户端全功能矩阵、多客户端并发、断线重连、重启恢复、30 分钟浸泡、`-race` 检测、Windows 11 实机测试 |
 

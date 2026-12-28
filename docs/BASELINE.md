@@ -153,3 +153,14 @@
 
 最终复跑（同一脚本，干净服务端）：`windows_tailscale_test.py` **49/0**（tcp/ws/kcp/dns 四传输
 各 11 项 + 隧道 5 项）。
+
+
+## 第 137 轮补充：stage loader 下发协议
+
+- `internal/core/stage.go` 实现 stage loader 40 字节请求（magic + 模板 + 配置槽 +
+  XOR 0x99）并挂钩在 TCP/WS 监听握手前；新增 `internal/core/stage_test.go`。
+- 与官方 4.9.3 服务端在相同监听器配置下响应逐字节一致（5,105,152 字节）。
+- Windows 11 真机实测 stage（`arch=windows_amd64.exe`，监听器 `0.0.0.0:28090` →
+  `100.104.230.76:28090`）：约 54.7s 上线，`HostName=Yigod, OsName=windows_amd64,
+  Tp=tcp`，`/api/file/ls C:\` 48 项、`/api/terminal/shell` code=0。
+- `go test ./internal/core ./internal/dl` 通过。

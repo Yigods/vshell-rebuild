@@ -6469,3 +6469,64 @@ macOS 本机 Tailscale IP `100.104.230.76`，tailnet 内 Windows 节点 `Yigod`
 `--with-doh` 自动起 OSS 桩/DoH 中继，`--skip-tunnels` 只跑传输）+ `tools/windows_echo.py`
 + `tools/windows_oss_stub.py`；在干净服务端上复跑 `windows_tailscale_test.py` **49/0**
 （4 传输 × 11 项 + 隧道 5 项）。
+
+
+---
+
+## 137 轮：stage loader 服务端下发协议还原 + Windows 真机 stage 上线
+
+### 1. 问题
+
+用户要求对 Tailscale Windows 100.105.146.79 做远控测试并生成 stage。按既有 API 配好
+TCP 监听器（`0.0.0.0:28090` → `100.104.230.76:28090`）并生成 `windows_amd64.exe` stage
+（3584 字节）后，Windows 真机执行时服务端日志出现：
+
+```text
+listener 1 接入 192.168.65.1:xxxxx
+listener 1 读版本帧失败: frame too large: 540292727   # 0x20343677 = "w64 "
+```
+
+即 stage loader 连上监听端口后发的不是 VShell 帧，而是一个独立的 40 字节请求；重建版
+`serve()` 没有实现该分支，所以 stage 无法上线（此前 `tools/probe/e2e.py` 的 stage 验证
+是对官方服务端做的，只覆盖了生成端一致性）。
+
+### 2. 协议还原（原始 4.9.3 服务端抓包 + 反推）
+
+启动原始 4.9.3 服务端（临时容器，19084/29100）做探针，向监听端口发送捕获到的 40 字节
+请求并观察响应，再用 XOR 0x99 还原：
+
+- 请求：`magic[6] + port[2 大端] + host[32 NUL 填充]`；服务端完全忽略 host/port（换错误
+  端口/域名仍返回同样内容），未知 magic 直接关闭连接。
+- magic → 模板：`w64`→`shellcode/<mode>_windows_amd64.exe`（5,105,152 B，`MZER` 反射
+  加载器）、`w32`→`shellcode/..._windows_i386.exe` (4,649,984 B)；`l64/l32/a64/a32/d64/m64`
+  分别对应 `stageless/<mode>_linux_amd64/linux_i386/linux_arm64/linux_arm/darwin_amd64/darwin_arm64`。
+- 配置槽：仅模板中 0x5000 槽被改写，明文 JSON 为
+  `{"server":ConnectAddr,"type":mode,"vkey":...,"proxy":"","salt":...,"l":false,"e":false,"d":30,"h":10}`
+  （**注意 d/h 固定 30/10，不取监听器上的 PingInterval/DisconnectTimeout 20/60**）。
+- 下发：配置槽写完后的整份模板逐字节 XOR `0x99`，原样写回并关连接；loader 端收完、
+  XOR `0x99`、映射执行（Windows 侧进程名保持 loader 文件名）。
+- 逐字节对拍：把原始服务端监听器配置改成与重建版相同（server/vkey/salt 一致）后，
+  两边响应同为 **5,105,152 字节且 `orig == new`**。
+
+### 3. 实现
+
+新增 `internal/core/stage.go`：`tryServeStage()` 在 `serve()` 建 `session` 前分流——
+`br.Peek(4)` 命中 `w64 `/`w32 `/`l64 `/`l32 `/`a64 `/`a32 `/`d64 `/`m64 ` 才继续读满
+40 字节并接管，否则不消费字节交回原握手（不破坏正常客户端/畸形帧行为）。按 magic 选
+`dl.Load` 模板，`dl.PatchCore` 写固定 d=30/h=10 配置，全文件 XOR 0x99 写回。
+新增 `internal/core/stage_test.go`：验证 Windows amd64 下发内容与期望模板/配置槽/XOR 完全
+一致、正常版本帧不被误判且数据不被消费、全部 magic 的 tcp/ws 模板存在。`go test ./internal/core ./internal/dl` 通过。
+
+### 4. Windows 11 真机端到端
+
+- 重新构建部署（`docker compose -f deploy/docker-compose.yml up -d --build`）后重启监听器 Id 1；
+  重新生成 `dist/vshell_stage_windows_amd64.exe`（3584 B，PE32+），scp 到 Windows
+  `C:\Users\27814\vswin\win_remote_stage2.exe`。
+- Windows 侧用 `powershell Start-Process -FilePath ... -Wait` 启动（GUI 子系统，普通
+  `cmd /c exe` 会立即返回导致 SSH 会话关闭时子进程被回收）；约 **54.7 秒**后服务端
+  `/api/client/list` 出现 `Id=2, HostName=Yigod, OsName=windows_amd64, Tp=tcp,
+  ProcessName=win_remote_stage2.exe, IsConnect=true`。
+- 随后 `/api/file/ls C:\` 返回 48 项，`/api/terminal/shell` code=0；测试完
+  `taskkill /F /IM win_remote_stage2.exe` + `/api/client/dellist` 清理，客户端列表归零。
+- 说明：Windows 上 stage 从启动到上线实测约 55 秒（stage loader 下载 5.1MB 后在内存中
+  解密并启动完整客户端），使用时应等待 1 分钟左右再刷新。

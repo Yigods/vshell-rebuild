@@ -454,3 +454,28 @@ json: {server, type, vkey, proxy, salt, l, e, d, h}
 ```
 11 gen_core  online=true   12 [kworker/0:2] online=true   ← stage loader 的伪装进程名
 ```
+
+### 服务端 stage loader 下发协议（第 137 轮，`internal/core/stage.go`）
+
+stage 载荷（`/api/download/stage?arch=&id=` 下发的 3.5KB Windows PE / 9.8KB Linux ELF 等）本身不带配置槽，只把 `ConnectAddr` 写进地址/端口占位；运行后连上监听端口，先发 **40 字节**：
+
+```text
+magic[6]   平台/架构 magic，如 "w64   " / "w32   " / "l64   " / "l32   " / "a64   " / "a32   " / "d64   " / "m64   "
+port[2]    大端端口（服务端不校验，忽略）
+host[32]   NUL 填充地址（服务端不校验，忽略）
+```
+
+官方 4.9.3 服务端在每个 TCP/WS 监听接入时先识别这 6 字节 magic（不可能与正常 VShell 帧头 `u32 小端长度` 碰撞），命中后按 magic 选模板并写入监听器配置槽（**固定 `d=30,h=10`**，`server=ConnectAddr`、`type=监听器模式`、`vkey`、`proxy=""`、`salt`、`l=false`、`e=false`）：
+
+| magic | 模板 |
+|---|---|
+| `w64   ` | `shellcode/<mode>_windows_amd64.exe`（反射加载器，带配置槽） |
+| `w32   ` | `shellcode/<mode>_windows_i386.exe` |
+| `l64   ` / `l32   ` | `stageless/<mode>_linux_amd64` / `_linux_i386` |
+| `a64   ` / `a32   ` | `stageless/<mode>_linux_arm64` / `_linux_arm` |
+| `d64   ` / `m64   ` | `stageless/<mode>_darwin_amd64` / `_darwin_arm64` |
+
+模板整体逐字节 **XOR `0x99`** 后原样写回连接并关闭；stage loader 收完、XOR `0x99` 还原、映射执行，即得到完整客户端（进程名保持 loader 自身）。未知 magic 直接关连接；host/port 字段即使与监听器不一致也照样按 magic 下发（与原程序实测一致）。
+
+重建版实现要点：`serve()` 在创建 `session` 前用 `bufio.Reader.Peek(4)` 分流（前 4 字节匹配 `w64 `/`l64 ` 等前缀才接管，否则原样交给正常握手，不消费任何字节）；`internal/core/stage_test.go` 覆盖请求解析、模板、配置槽与 XOR；同一监听器配置下与官方 4.9.3 服务端响应 **5,105,152 字节逐字节一致**。
+

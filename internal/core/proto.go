@@ -230,6 +230,10 @@ func (s *Server) serve(ln *model.Listener, c net.Conn) {
 		cd = newPlainCodec()
 	}
 	br := bufio.NewReaderSize(c, 64<<10)
+	if !isKCP && s.tryServeStage(ln, c, br) {
+		_ = c.Close()
+		return
+	}
 	ss := &session{srv: s, ln: ln, c: c, r: br, cd: cd, done: make(chan struct{}), tickC: make(chan struct{}, 1), born: time.Now(), isKCP: isKCP}
 	ss.fr = &frameReader{cd: cd, r: br}
 	ss.remoteIP = remoteIPOf(c.RemoteAddr())
