@@ -6684,3 +6684,51 @@ Tailscale 经 DERP 中继（RTT ~370ms，且会时段性抖动/丢包）时：
     修改时间 `2026-12-28 10:00:00`、删除均成功，全程无 `id error`；
   - 测试文件/文件夹已从 Windows 清理（`vs_ui_*` 无残留）。
 - 部署：重新构建 `vshell:4.9.3` 镜像并重启监听器 #1，Windows 客户端 #3 上线后复测通过。
+
+---
+
+## 141 轮：修复 Windows 盘符识别（返回全部驱动器而非固定 `/`）
+
+### 1. 根因
+
+`/api/file/getdisk` 与 `/api/file/ls {path:""}` 之前忽略客户端 Type=A 应答正文，固定返回
+`[{name:"/", ...}]`；Windows 客户端实际上已在应答里带回盘符列表，导致网页文件树只显示
+一个 `/`，看不到 D/E/F 等盘。
+
+实际抓到的客户端 Type=A 原始正文（制表符分 4 段）：
+
+- Windows 11 真机 #3：
+  `C:\Users\27814\vswin	C:D:E:F:	windows_amd64 Yigod	YIGOD\27814`
+  → 第 2 段 `C:D:E:F:` 为四个盘。
+- 官方 Linux stageless 客户端（容器内）：
+  `/go	/	linux_amd64 <container>	root`
+  → 第 2 段 `/`，保持单根。
+
+### 2. 修复
+
+- `internal/module/remote/file.go` 新增 `parseDiskList(body)`：
+  - 取制表符第 2 段；含 `:` 时按 `:` 拆分并组装成 `C:\`、`D:\`、`E:\`、`F:\`
+    （单字母自动大写 + `:\`）；`/` 或无法识别时回退 `diskList()` 的 `/`（兼容 Linux
+    客户端与 fakeclient 测试）。
+  - `getdisk` 与 `ls` 的空路径（Type=A）都改为返回 `parseDiskList(应答)`。
+- `internal/module/remote/file_test.go` 增加 `TestParseDiskList`：
+  Windows 四盘、Linux `/`、空/`1`/`ERROR://`/无盘字段回退 `/`。
+- 前端 `FileTree` 磁盘节点直接使用返回的 name；自动选中第一个盘（`C:\`）；点击其他盘
+  节点（如 `D:\`）时 `path-browserify` normalize 保留反斜杠并调用
+  `/api/file/ls {id, path:"D:\"}`，无需改动前端资源。
+
+### 3. 验证
+
+- `go test ./internal/module/remote -v`：`TestParseDiskList` 等全部 PASS；
+  `go vet ./...` / `go test ./...` 全过。
+- API：
+  - Windows #3 `getdisk` / `ls {path:""}` 返回
+    `[C:\, D:\, E:\, F:\]`（4 个 `isDir=true` 条目）；
+  - Linux 官方客户端 `getdisk` 返回 `/`，`ls /` 正常列目录。
+- 浏览器（预览 Chrome，`/index.html?v=140#/clientManager/3`）：
+  - 左侧文件树显示 `3: 192.168.65.1` 及 `C:\`、`D:\`、`E:\`、`F:\` 四个盘符；
+  - 打开页面自动加载 `C:\` 根目录；
+  - 点击 `D:\` 后表格切换到 D 盘并显示 142 条（含 `2025攻击方总结报告模板.docx` 等）；
+  - E/F 盘 API 列表分别返回 73/50 条。
+- 临时 Linux 探测容器、客户端 #5 与临时监听器 #2 已全部清理；当前仅保留监听器 #1
+  与 Windows 客户端 #3 在线。

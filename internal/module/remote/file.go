@@ -60,9 +60,49 @@ type lsItem struct {
 	Size  int64  `json:"size"`
 }
 
-// diskList 是"取磁盘"的固定结果（原程序在 Linux 客户端上就回这一条）。
+// diskList 是 Linux/未知响应的默认磁盘结果（官方 Linux 客户端就回这一条）。
 func diskList() []lsItem {
 	return []lsItem{{Name: "/", IsDir: true, Time: "0", Mode: "0", Size: 0}}
+}
+
+// parseDiskList 解析客户端对 Type=A 的应答。实测原始正文（制表符分 4 段）：
+//
+//	Windows: "C:\\Users\\27814\\vswin\tC:D:E:F:\twindows_amd64 Yigod\tYIGOD\\27814"
+//	Linux:   "/go\t/\tlinux_amd64 <container>\troot"
+//
+// 第 2 段是磁盘列表：Windows 为紧凑的 `C:D:E:F:`（每盘一个冒号），Linux 为 `/`。
+// 没有制表符或无法识别时（例如 fakeclient 的任意应答）回退到 `/`，保持旧的兼容行为。
+func parseDiskList(body []byte) []lsItem {
+	fields := strings.Split(string(body), "\t")
+	if len(fields) < 2 {
+		return diskList()
+	}
+	drives := strings.TrimSpace(fields[1])
+	if drives == "" || drives == "/" {
+		return diskList()
+	}
+	if !strings.Contains(drives, ":") {
+		return diskList()
+	}
+	var out []lsItem
+	for _, seg := range strings.Split(drives, ":") {
+		seg = strings.TrimSpace(seg)
+		seg = strings.Trim(seg, "\\/ ")
+		if seg == "" {
+			continue
+		}
+		name := seg
+		if len(name) == 1 {
+			name = strings.ToUpper(name) + ":\\"
+		} else if !strings.HasSuffix(name, ":") && !strings.HasSuffix(name, ":\\") {
+			name += ":\\"
+		}
+		out = append(out, lsItem{Name: name, IsDir: true, Time: "0", Mode: "0", Size: 0})
+	}
+	if len(out) == 0 {
+		return diskList()
+	}
+	return out
 }
 
 // param 取参数 —— **只读 JSON body**（第 71 轮实测，官方 4.9.3）：
@@ -155,7 +195,7 @@ func (m *Module) ls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if typ == "A" {
-		httpx.OK(w, diskList())
+		httpx.OK(w, parseDiskList(body))
 		return
 	}
 	items := parseLs(body)
@@ -171,11 +211,12 @@ func (m *Module) getdisk(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, "id error")
 		return
 	}
-	if _, err := m.run.Request(id, envelope("A", ""), nil); err != nil {
+	body, err := m.run.Request(id, envelope("A", ""), nil)
+	if err != nil {
 		httpx.Fail(w, ErrOffline)
 		return
 	}
-	httpx.OK(w, diskList())
+	httpx.OK(w, parseDiskList(body))
 }
 
 // 客户端把结果包成 "->|...(内容)...|<-"，失败时内容是 "ERROR://<原文>"。

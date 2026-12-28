@@ -75,3 +75,29 @@ func TestJoinPathRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDiskList(t *testing.T) {
+	win := []byte("C:\\Users\\27814\\vswin\tC:D:E:F:\twindows_amd64 Yigod\tYIGOD\\27814")
+	got := parseDiskList(win)
+	want := []string{`C:\`, `D:\`, `E:\`, `F:\`}
+	if len(got) != len(want) {
+		t.Fatalf("windows disks len=%d got=%+v", len(got), got)
+	}
+	for i, w := range want {
+		if got[i].Name != w || !got[i].IsDir {
+			t.Errorf("disk[%d]=%+v want name %q isDir", i, got[i], w)
+		}
+	}
+	lin := []byte("/go\t/\tlinux_amd64 host\troot")
+	got = parseDiskList(lin)
+	if len(got) != 1 || got[0].Name != "/" {
+		t.Fatalf("linux disks=%+v", got)
+	}
+	// 非标准/fakeclient 响应回退 `/`
+	for _, body := range []string{"", "1", "ERROR://x", "a\tb\tc"} {
+		got = parseDiskList([]byte(body))
+		if len(got) != 1 || got[0].Name != "/" {
+			t.Errorf("fallback %q => %+v", body, got)
+		}
+	}
+}
