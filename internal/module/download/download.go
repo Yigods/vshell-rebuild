@@ -25,12 +25,15 @@ import (
 
 // Module 客户端生成。
 type Module struct {
-	st *store.Store
-	au *httpx.Auth
+	st  *store.Store
+	au  *httpx.Auth
+	vip bool
 }
 
-// New 构造模块。
-func New(st *store.Store, au *httpx.Auth) *Module { return &Module{st: st, au: au} }
+// New 构造模块。vip 对应原版授权 vip 开关：oss 监听器的 stageless/dll 下载需 VIP。
+func New(st *store.Store, au *httpx.Auth, vip bool) *Module {
+	return &Module{st: st, au: au, vip: vip}
+}
 
 // Register 注册路由。
 func (m *Module) Register(mux *http.ServeMux) {
@@ -88,6 +91,10 @@ func (m *Module) generate(kind string) http.HandlerFunc {
 			l, err := m.st.Listener(id)
 			if err != nil {
 				httpx.Fail(w, "not found")
+				return
+			}
+			if l.Mode == "oss" && (kind == "stageless" || kind == "dll") && !m.vip {
+				httpx.Fail(w, "Not VIP License")
 				return
 			}
 			req.Mode = l.Mode

@@ -1,7 +1,11 @@
 package remote
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -99,5 +103,33 @@ func TestParseDiskList(t *testing.T) {
 		if len(got) != 1 || got[0].Name != "/" {
 			t.Errorf("fallback %q => %+v", body, got)
 		}
+	}
+}
+
+func TestSaveScreenshotPNG(t *testing.T) {
+	dir := t.TempDir()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(old) }()
+	data := []byte{0xff, 0xd8, 0xff, 0xd9, 0x01, 0x02}
+	saveScreenshotPNG(3, base64.StdEncoding.EncodeToString(data))
+	files, _ := filepath.Glob(filepath.Join(dir, "screenshot", "3", "*.png"))
+	if len(files) != 1 {
+		t.Fatalf("screenshots saved=%v", files)
+	}
+	got, err := os.ReadFile(files[0])
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("saved png mismatch: %x err=%v", got, err)
+	}
+	// 非法 base64 应静默忽略，不新增文件。
+	saveScreenshotPNG(3, "!!!not-base64!!!")
+	files2, _ := filepath.Glob(filepath.Join(dir, "screenshot", "3", "*.png"))
+	if len(files2) != 1 {
+		t.Fatalf("invalid base64 created file: %v", files2)
 	}
 }

@@ -41,6 +41,7 @@ import (
 
 	"vshell/rebuild/internal/config"
 	"vshell/rebuild/internal/core"
+	"vshell/rebuild/internal/dl"
 	"vshell/rebuild/internal/httpx"
 	"vshell/rebuild/internal/lic"
 	"vshell/rebuild/internal/logx"
@@ -74,11 +75,21 @@ func main() {
 		port    = flag.String("port", "", "web 端口（覆盖 setting.conf 的 web_port）")
 		ip      = flag.String("ip", "", "web 监听地址（覆盖 web_ip）")
 		plugins = flag.String("plugins", "./plugins", "插件目录")
+		assets  = flag.String("assets", "", "载荷模板目录（缺省：VSHELL_ASSETS → own_assets → _assets）")
 		uiDir   = flag.String("ui", "", "静态资源目录（缺省用内嵌 UI）")
 		dev     = flag.Bool("dev", false, "开发模式：日志只写 stderr，且忽略 log_path")
 		ver     = flag.Bool("version", false, "打印版本后退出")
 	)
 	flag.Parse()
+	if *assets != "" {
+		dl.Dir = *assets
+	} else if os.Getenv("VSHELL_ASSETS") == "" {
+		// 与参考项目一致的优先级：工作目录下存在 own_assets/stageless/ 时优先使用
+		// 自建模板（agent/scripts/build_own_assets.py 产物），否则回退官方 _assets/。
+		if st, err := os.Stat("own_assets/stageless"); err == nil && st.IsDir() {
+			dl.Dir = "own_assets"
+		}
+	}
 
 	if *ver {
 		fmt.Printf("VShell rebuild %s (%s)\n", lic.Version, buildVersion)
@@ -145,6 +156,12 @@ func run(confDir, dbPath, port, ip, plugins, uiDir string, dev bool) error {
 
 	// ---- 授权 ----
 	info := checkLicense(cfg.Get(config.License))
+	// vip：有合法授权时取授权里的 Vip；没有/无效授权时保持开源兼容默认 true
+	//（原版未授权会拒绝 OSS 监听器与插件，但本项目默认部署不带授权码也要能完整体验）。
+	vip := true
+	if info != nil {
+		vip = info.Vip
+	}
 
 	// ---- 组装 ----
 	au := httpx.NewAuth([]byte(jwtSecret), adminUser, adminPass)
@@ -163,10 +180,10 @@ func run(confDir, dbPath, port, ip, plugins, uiDir string, dev bool) error {
 	mods := []interface{ Register(*http.ServeMux) }{
 		user.New(au),
 		client.New(st, au, run),
-		listener.New(st, au, run),
+		listener.New(st, au, run, vip),
 		tn,
-		download.New(st, au),
-		runner.New(st, au, run, plugins),
+		download.New(st, au, vip),
+		runner.New(st, au, run, plugins, vip),
 		setting.New(cfg, au),
 		dashboard.New(st, au, cfg, info, run, lic.Version),
 		remote.New(au, run),
@@ -281,12 +298,7 @@ func startPprof(ip, port string) *http.Server {
 	return srv
 }
 
-func assetDirNote() string {
-	if v := os.Getenv("VSHELL_ASSETS"); v != "" {
-		return v
-	}
-	return "_assets"
-}
+func assetDirNote() string { return dl.Dir }
 
 // checkLicense 解析并校验激活码；失败只降级不退出（与原程序一致）。
 func checkLicense(raw string) *lic.Info {

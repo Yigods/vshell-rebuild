@@ -99,7 +99,7 @@ func handleListenerQuery(conn net.Conn, br *bufio.Reader, l *model.Listener) {
 			return
 		}
 		body = append([]byte(nil), tmpl...)
-		if err := dl.PatchAddrPort(body, h+":"+strconv.Itoa(port)); err != nil {
+		if err := dl.PatchHostPort(body, h, port); err != nil {
 			return
 		}
 	} else {

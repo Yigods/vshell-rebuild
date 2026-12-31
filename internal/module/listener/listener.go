@@ -26,11 +26,12 @@ type Module struct {
 	st  *store.Store
 	au  *httpx.Auth
 	run *core.Manager
+	vip bool
 }
 
-// New 构造模块。
-func New(st *store.Store, au *httpx.Auth, run *core.Manager) *Module {
-	return &Module{st: st, au: au, run: run}
+// New 构造模块。vip 对应原版授权/配置的 vip 开关（OSS 模式监听器的门槛）。
+func New(st *store.Store, au *httpx.Auth, run *core.Manager, vip bool) *Module {
+	return &Module{st: st, au: au, run: run, vip: vip}
 }
 
 // Register 注册路由。
@@ -134,6 +135,11 @@ func isWsURL(s string) bool {
 
 func (m *Module) add(w http.ResponseWriter, r *http.Request) {
 	in := parseReq(r)
+	// VIP 校验在取号之前（oss 监听器需要授权；与参考/官方门槛一致）。
+	if in.Mode == "oss" && !m.vip {
+		httpx.Fail(w, "Not VIP License")
+		return
+	}
 	// 原程序先取号再校验：参数不合法的 add 也会吃掉一个号（对拍时体现为下一条
 	// 失败的 add 报出来的 id 比这边大）。顺序照抄，别挪到校验后面。
 	in.Listener.Id = m.st.NextID("listeners")
@@ -184,6 +190,10 @@ func (m *Module) edit(w http.ResponseWriter, r *http.Request) {
 	cur, err := m.st.Listener(in.Id)
 	if err != nil {
 		httpx.Fail(w, "not found")
+		return
+	}
+	if in.Mode == "oss" && !m.vip {
+		httpx.Fail(w, "Not VIP License")
 		return
 	}
 	// 编辑时按"合并后的模式"判断：只有最终是 ws 才校验地址

@@ -6884,3 +6884,116 @@ gzip 解压后是 `ff d8` 开头的 JPEG（98,612 字节压缩帧）。
 
 容器内 `gofmt` / `go vet ./...` / `go test ./...` 全过；三个改动的 JS chunk 均通过
 `node --check`；`ui/index.html` 与所有 JS 引用的缓存版本统一为 `?v=143`。
+
+---
+
+## 第 144 轮：对照 xiaoliuhua2/vshell 源码审计 payload 生成与其它缺陷
+
+本轮按用户要求重新通读参考项目 `https://github.com/xiaoliuhua2/vshell`（clone 至
+`/tmp/ref_vshell`，commit `89b92ca`，MIT）的服务端与 agent 源码，逐项对照我们 payload
+生成、下载、插件运行与客户端 API 实现，修复了以下真实缺陷（均不破坏原有官方对拍基线）：
+
+### 1. stage / shellcode 地址解析与模板生成缺陷
+
+- 之前 `genAddrPort` 用旧的 `SplitServer`：错误文案不是官方的
+  `host format error` / `port format error`，缺少 32 字节 host 上限校验（官方
+  `host too long`），且 ws 模式没有按官方 `url.Parse → u.Host → SplitHostPort` 解析。
+  新增 `dl.ParseConnectAddr`、`dl.PatchHostPort`，统一 stage / shellcode / 监听器 HTTP
+  stage 分支的地址填充。
+- 官方错误优先级已按参考源码精确对齐：
+  - shellcode：mode 校验 → 地址解析 → host 长度（>32 报 `host too long`）→ 读模板；
+  - stage：mode 校验 → 地址解析 → 读模板 → 填模板时检查 host 长度。
+  这样「模板不存在 + host 过长」时两者返回不同的首个错误，与参考实现一致。
+- 之前 shellcode 的 `.c` / `.raw.txt` 是由我们拿 `.bin` 自行拼前缀合成，与官方模板
+  内容完全不同；官方是直接读取 `_assets/shellcode/<tp>_<arch>.c` / `.raw.txt` 文本模板
+  做 `\xNN` / 十六进制文本替换。现在改为直接读取并替换文本模板，线上实测
+  `windows_amd64.c` / `.raw.txt` 与独立按官方规则替换的结果逐字节一致。
+- 监听器 HTTP 分支 `GET /?…&stage=true` 改用 `PatchHostPort`，避免把 `h:p` 拼成字符串
+  再走 `SplitAddr` 在 IPv6/边界情况下行为偏差。
+
+### 2. dns/doh/dot 配置槽 proxy 误用 fallback
+
+`listenerConfig` 之前对 dns/doh/dot 优先取 `r.Proxy`，为空才用 `listener.DNSDomain`；
+参考实现与官方一致：dns/doh/dot 的配置槽 `server=PublicDNS`、`proxy=DNSDomain`（始终），
+仅 oss 使用 `OssUrl` / 代理 query。已修正并新增 `TestListenerConfigDNSProxy`。
+
+### 3. UPX 压缩后指纹擦除不完整
+
+之前只随机化 `UPX!` 一处魔数；参考实现会处理完整指纹：
+- PE 头部 `4.22\0UPX!` 9 字节同长度随机可打印字符；
+- 其余所有 `UPX!`（共享随机 3 可打印字符 + `!`）；
+- `UPX0/UPX1/UPX2` 节名各自替换为 4 个随机可打印字符；
+- `$Info: … $` 与 `$Id: … $` 横幅正文替换为等长随机可打印字符（0x21..0x7e）。
+现在 `mangleUPX` 按此实现（crypto/rand），线上 `upx=1` 下载结果已无 `UPX!` / `UPX0/1/2`，
+ELF 头保持完整，`$Info/$Id` 横幅为随机可打印且两次请求字节不同；体积仍在 4MB 以内。
+
+### 4. Windows 插件运行缺少 Donut 内存加载载荷（重大缺口）
+
+之前 `/api/runner/runplugin` 对 Windows 客户端直接把插件文件字节 hex 成 `Z1` 发送，
+官方 agent 需要的是 Donut 封装的可执行载荷，因此真实 Windows 插件无法按官方方式加载。
+参考项目从 `Binject/go-donut` 复刻了正确生成器，本轮将其移植到
+`internal/module/runner/donut.go`（含 Chaskey-CTR 加密、Maru/Speck 哈希、GUID/API 表、
+EXE/DLL/NET 头、DonutInstance/DonutModule、loader 拼接），并内嵌官方
+`plugin_loader_amd64.bin`（10575B）/ `plugin_loader_386.bin`（9576B）；添加参考项目同款
+样本测试 fixture（`testdata/wincap/`）与 `donut_test.go`，EXE/DLL/I386/NET 产物与参考
+样本在固定随机数下逐字节一致。
+- `run` 顺序与校验按官方/参考对齐：VIP 校验 → 客户端存在性（`未找到客户端`）→ 读取
+  `plugins/<pluginName>` → dns/doh/dot/oss 限制提示 → Windows 扩展名
+  （`.exe/.dll/.net`，否则 `windows support exe,net,dll extension`）→ 生成 Donut 载荷，
+  `Z2=C:\Windows\System32\svchost.exe`，`.net` 时 `Z4="true"` 否则 `"false"`；非 Windows
+  沿用 `elf/so/dylib` 扩展与原始字节 hex。
+- 真机验证（Windows #3，tcp/Tailscale）：上传一个 2.4MB 的 Go 编译探针 exe，调用
+  `/api/runner/runplugin` 返回 `code=0, result="VSR144_DONUT_PROBE_OK\n"`，证明 Donut
+  载荷已在真实 Windows 客户端成功加载执行并回传 stdout；`.txt` 插件正确返回
+  `windows support exe,net,dll extension`；不存在插件/不存在客户端错误文案也一致。
+
+### 5. OSS VIP 门槛缺失
+
+之前我们没有任何 `vip` 判断（开源/公开基线始终放行）。参考实现与官方授权门槛为：
+- `/api/listener/add` 与 `/api/listener/edit` 的 `Mode=oss` 非 VIP → `Not VIP License`；
+- `/api/download/{stageless,dll}` 对 oss 监听器非 VIP → `Not VIP License`；
+- `/api/runner/runplugin` 非 VIP → `Not VIP License`（且在校验客户端/插件之前）。
+现在 `listener`/`download`/`runner` 模块注入 `vip bool`，`main.go` 用 `checkLicense`
+解析结果（解析失败/未配置时开源兼容保留 `vip=true`）；`add` 的 VIP 校验在取号之前。
+当前容器配置的 OpenSource license 解析为 `vip=true`，因此功能正常。
+
+### 6. `/api/screenshot/get` 缺少服务端截图落盘
+
+参考实现会在返回 base64 的同时把 PNG 写到 `<cwd>/screenshot/<id>/<unix>.png`（目录 0766、
+文件 0666，失败静默忽略）。已在 `remote.screenshot` 中新增 `saveScreenshotPNG` 并补
+`TestSaveScreenshotPNG`。真机验证：`/api/screenshot/get?id=3&quality=small` 返回
+code=0、156,428 字符，容器内生成 `/app/screenshot/3/<unix>.png`（117,320 字节）。
+
+### 7. 引入参考项目的可选载荷源码（agent/）
+
+按“阅读他的源码，完善我的项目”的要求，本轮将参考项目的 `agent/`（106 个文件，约 740KB，
+MIT，见 `agent/LICENSE`）与 `OWN_PAYLOAD.md` 作为**可选模板源码/重建工具**引入：
+- 包含 Go agent（tcp/ws/kcp/dns/oss、eBPF、DLL/内存加载）、C/PIC Stage、RDI
+  loader、x86/x64 Shellcode 汇编与 PIC 模板、`strcrypt` 字符串混淆、`make_dual_pe.py`、
+  `build_own_assets.py` 等；`agent/` 在容器内 `go test ./...` 全部通过。
+- 服务端新增 `-assets <dir>` 参数和 `own_assets/` 自动识别（存在
+  `own_assets/stageless/` 时优先，否则回退 `_assets/`；`VSHELL_ASSETS` 仍作为默认环境变量），
+  便于把 `build_own_assets.py` 产物直接喂给服务端；默认部署与测试仍使用官方提取的
+  `_assets/`，不改变既有对拍基线。
+- 第 142 轮曾记录「不引入该套自研 agent」；本轮根据用户要求改为可选引入，但不替换
+  官方模板、不改变默认基线。`THIRD_PARTY_NOTICES.md` / `README.md` / `OWN_PAYLOAD.md`
+  已补充来源与许可见说明；`.gitignore` 忽略 `own_assets/` 与构建产物 `knock.bpf.o`。
+
+### 8. 回归与线上验证
+
+- 容器内 `gofmt`、`go vet ./...`、`go test ./...`（根模块）全过；`agent/` 内
+  `go test ./...` 全过（含新增 `dl_test.go` 的 host 校验/模板文本替换/DNS proxy/UPX
+  擦除测试，`runner` 的 Donut fixture 逐字节测试、截图落盘测试）。
+- 线上（Docker 重建部署，监听器 #1 启动，Windows #3 tcp 重连）：
+  - stage linux_amd64 与按官方 slot 规则填充的期望逐字节一致（9,800 字节）；
+  - shellcode `.exe` / `.bin` / `.c` / `.raw.txt` 全部 200，`.bin`/`.c`/`.raw.txt`
+    与独立期望逐字节一致；
+  - 临时监听器验证错误顺序/文案：非法地址 `host format error`、端口越界
+    `port format error`、33 字节 host `host too long`、stage 缺模板优先
+    `open stage/…: file does not exist`、shellcode 长 host 优先 `host too long`；
+  - `upx=1` stageless（linux_amd64）两次下载均 <4MB、内容不同、无 `UPX!`/`UPX0/1/2`、
+    ELF 头完整、`$Info/$Id` 横幅均随机可打印；
+  - 监听器 HTTP 分支实测：`GET /?a=l64&...&stage=true` 返回 9,800 字节 stage 模板，
+    `/slt`（不带 query、Host 头指定地址）返回 1,824 字节脚本且地址/模式/agent 名替换正确；
+  - 真机截图、插件 Donut 执行（见上）、`.txt` 扩展拒绝与错误路径均通过。
+- 临时监听器/插件文件/探针容器已清理；当前保留监听器 #1 与 Windows #3 在线。

@@ -74,7 +74,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now vshell
 - `VSSGEO=0`：关闭每条握手的百度 IP 归属地查询（离线部署加速；官方在线会查，离线默认 5s 超时拖慢握手）；
 - `VSWAIT`（默认 20s）：无 chan 时请求等待；`VSOPENWAIT`（10s）、`VSRESPTIMEOUT`（90s）、`VSTUNWAITBUSY`（8s）：高延迟链路超时；`VSROLEWAIT`（1.5s）；`VSCONFD`（10ms）；`VSPING/VSPINGGAP/VSCONFONE/VSCONFCLOSE/VSSUCS/VSOPENACK/VSOPENWAIT/...`：协议时序实验档，细节见 `internal/core` 注释与 `docs/ROUNDS.md`；
 - `VSQUIRK=udp5`：复刻官方 socks5 udp5 越界 exit 2（默认安全防御，不崩）；
-- `VSHELL_ASSETS`：自定义载荷资产目录；`VSKCPLOG`/`VSKCPHDRACK`/`SESSDUMP`/`VSFRAMEDUMP` 调试用。
+- `VSHELL_ASSETS`：自定义载荷资产目录（命令行 `-assets <dir>` 优先级更高；存在 `own_assets/stageless/` 时自动使用 `own_assets/`，默认 `_assets/`）；`VSKCPLOG`/`VSKCPHDRACK`/`SESSDUMP`/`VSFRAMEDUMP` 调试用。
 
 ## 5. 备份 / 恢复 / 升级
 

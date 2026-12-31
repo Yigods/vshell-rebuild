@@ -8,3 +8,5 @@
 !/download/.gitkeep
 
 /deploy/tls/
+/own_assets/
+/agent/internal/agent/knock.bpf.o

@@ -1,6 +1,7 @@
 package dl
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -88,9 +89,9 @@ func (r Req) listenerConfig(mode string) CoreConfig {
 	switch mode {
 	case "dns", "doh", "dot":
 		server = r.PublicDNS
-		if r.DNSDomain != "" {
-			proxy = r.DNSDomain
-		}
+		// 官方对 dns/doh/dot 恒用监听器的 DNSDomain 覆盖 proxy（即使 DNSDomain 为空，
+		// 也不会回退到查询参数 proxy）。
+		proxy = r.DNSDomain
 	}
 	return CoreConfig{
 		Server: server,
@@ -127,41 +128,38 @@ func genAddrPort(r Req, mode, filename string) ([]byte, string, error) {
 	if mode != "tcp" && mode != "ws" {
 		return nil, "", fmt.Errorf("Stage support TCP/WS only")
 	}
-	// 官方先解析 ConnectAddr（host:port 或 ws://host:port/path），地址不合法就直接
-	// 返回 net 的错误文案，根本不会去 embed 里找模板。
-	if _, _, err := SplitServer(r.ConnectAddr); err != nil {
-		return nil, "", err
-	}
-	arch := r.Arch
-	suffix := ""
-	for _, ext := range []string{".c", ".raw.txt"} {
-		if strings.HasSuffix(arch, ext) {
-			suffix = ext
-			arch = strings.TrimSuffix(arch, ext)
-			break
-		}
-	}
-	if suffix != "" {
-		// .c / .raw.txt 由 .bin 现场生成：先按 .bin 模板打补丁，再套格式
-		bin, err := Load(r.Kind, mode, arch+".bin")
-		if err != nil {
-			return nil, "", err
-		}
-		if err := patch(bin, r.listenerConfig(mode)); err != nil {
-			return nil, "", err
-		}
-		if suffix == ".c" {
-			return FormatC(bin), filename, nil
-		}
-		return FormatHex(bin), filename, nil
-	}
-
-	data, err := Load(r.Kind, mode, arch)
+	// 官方先解析 listener 的 ConnectAddr（tcp→SplitHostPort，ws→url.Parse 取 Host）：
+	//   - Shellcode：先检查 host 长度（>32 → "host too long"），再找模板；
+	//   - Stage    ：先找模板，再在填充模板时检查 host 长度。
+	// 错误顺序与文案对齐官方 DownloadController.Stage / Shellcode。
+	host, port, err := ParseConnectAddr(r.ConnectAddr, mode)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := PatchAddrPort(data, r.ConnectAddr); err != nil {
+	if r.Kind == "shellcode" && len(host) > addrBufSize {
+		return nil, "", errors.New("host too long")
+	}
+	data, err := Load(r.Kind, mode, r.Arch)
+	if err != nil {
 		return nil, "", err
+	}
+	// shellcode 的 .c / .raw.txt 是独立文本模板（官方直接在整份文本里做全局占位替换，
+	// 不再从 .bin 现场套壳）；stage 只支持原始二进制模板。
+	if r.Kind == "shellcode" {
+		switch {
+		case strings.HasSuffix(r.Arch, ".c"):
+			data = patchShellcodeC(data, host, port)
+		case strings.HasSuffix(r.Arch, ".raw.txt"):
+			data = patchShellcodeHex(data, host, port)
+		default:
+			if err := PatchHostPort(data, host, port); err != nil {
+				return nil, "", err
+			}
+		}
+	} else {
+		if err := PatchHostPort(data, host, port); err != nil {
+			return nil, "", err
+		}
 	}
 	return data, filename, nil
 }

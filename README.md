@@ -32,7 +32,7 @@
 | **数据面** | 文件管理（ls/disk/cat/rm/rmlist/mv/mkdir/touch/modifytime/wget/edit/upload/download/OSS 中转）、终端（shell / ws）、截图、安装、插件上传与执行（runner）、WebSocket 桥 |
 | **传输层** | `tcp` / `ws` / `wss` / `kcp` / `dns` / `doh` / `dot` / `oss`；支持服务端主动拨号反连（tcp/ws/kcp，含 ebpf 标记连接与 proxy） |
 | **隧道** | `tcp` / `udp` / `socks5`（CONNECT / BIND / UDP ASSOCIATE）/ HTTP 代理 |
-| **载荷生成** | 基于 `_assets` 模板生成 stage / stageless / shellcode / DLL 等载荷，按 arch 与配置改写，产物与官方对齐；服务端支持 stage loader 下发协议（magic 请求 → shellcode/stageless 模板 + 配置槽 + XOR 0x99）以及 tcp/ws 监听器端口上的 `GET /?a=&h=&t=&p=&encode=&stage=`、`GET /?key=`、`/slt /slw /slk /swt /sww /swk` 下载/脚本分支 |
+| **载荷生成** | 基于 `_assets` 模板生成 stage / stageless / shellcode / DLL 等载荷，按 arch 与配置改写，产物与官方对齐；支持 stage/shellcode 地址校验（host/port 格式、32B 上限）、shellcode `.c/.raw.txt` 文本模板替换、dns/doh/dot 配置槽映射、UPX 压缩与完整指纹擦除（魔数/节名/横幅）、OSS VIP 门槛；插件运行支持 Windows Donut 内存加载载荷（exe/dll/net、amd64/i386）；服务端支持 stage loader 下发协议（magic 请求 → shellcode/stageless 模板 + 配置槽 + XOR 0x99）以及 tcp/ws 监听器端口上的 `GET /?a=&h=&t=&p=&encode=&stage=`、`GET /?key=`、`/slt /slw /slk /swt /sww /swk` 下载/脚本分支 |
 | **部署** | 多阶段 Dockerfile（非 root uid 10001）、Compose（服务端 + Go TLS 反代 + 健康检查 + 日志轮转 + 命名卷）、systemd、备份/恢复/升级 |
 | **质量保障** | 30+ 差分对拍/回归工具、真官方客户端全功能矩阵、多客户端并发、断线重连、重启恢复、30 分钟浸泡、`-race` 检测、Windows 11 实机测试 |
 
@@ -45,7 +45,7 @@ flowchart LR
     HTTP --> MOD["业务模块<br/>client / listener / tunnel / file / runner / ..."]
     MOD --> DB[("SQLite<br/>schema.sql")]
     CORE --> DB
-    MOD --> ASSETS["_assets 载荷模板"]
+    MOD --> ASSETS["_assets / own_assets 载荷模板"]
     MOD --> PLUG["plugins 插件目录"]
     MOD -- "反连 / 隧道流量" --> C
 ```
@@ -57,7 +57,7 @@ flowchart LR
 ### 前置条件
 
 - **Go 1.26+**（`go.mod` 要求 1.26.2）；`CGO_ENABLED=0` 即可构建（SQLite 使用纯 Go 驱动）
-- 仓库中的 `_assets/` 载荷模板目录（约 440 MB，**必须保留**，否则载荷下载接口会报模板缺失）
+- 仓库中的 `_assets/` 载荷模板目录（约 440 MB，**默认必须保留**；也可改用 `own_assets/` 或 `-assets` 指定目录，但至少要有一份模板，否则载荷下载接口会报模板缺失）
 - 可选：Docker 24+ / Docker Compose v2；Python 3（运行回归与测试工具）
 
 ### 方式一：本机编译运行
@@ -141,7 +141,8 @@ docker run -d --name vshell -p 8083:8083 \
 ├── internal/
 │   ├── config lic model store httpx dl stats core   # 基础设施、协议与传输核心
 │   └── module/              # 业务模块：user client listener tunnel download runner setting dashboard remote webui ...
-├── _assets/                 # 官方 4.9.3 载荷模板资产（stage/stageless/shellcode/dll 等）
+├── _assets/                 # 官方 4.9.3 载荷模板资产（stage/stageless/shellcode/dll 等，默认）
+├── agent/                   # 可选载荷模板源码与构建脚本（MIT，可重建 own_assets/，见 OWN_PAYLOAD.md）
 ├── ui/                      # 内嵌前端静态资源（编译时 embed）
 ├── plugins/                 # 插件上传/执行目录
 ├── deploy/                  # Dockerfile、Go TLS 反代、docker-compose.yml、build.sh、systemd 服务
@@ -159,6 +160,8 @@ docker run -d --name vshell -p 8083:8083 \
 | [docs/DEPLOY.md](docs/DEPLOY.md) | 构建与多架构、Compose + TLS 反代、systemd、uid 10001、备份恢复升级、配置/环境变量全表、镜像源 |
 | [docs/BASELINE.md](docs/BASELINE.md) | 全回归工具项数与基线、已知环境抖动白名单、真客户端/浸泡/race 结果 |
 | [docs/ROUNDS.md](docs/ROUNDS.md) | 逐轮逆向、对拍、踩坑与证据记录（6400+ 行） |
+| [OWN_PAYLOAD.md](OWN_PAYLOAD.md) | 用 `agent/` 源码重建 91 个载荷模板（`own_assets/`）及各载荷底层机制 |
+| [agent/README.md](agent/README.md) | 载荷源码（Go agent / Stage / RDI loader / Shellcode / 构建脚本）说明 |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 第三方组件、UPX、原厂素材与许可提示 |
 
 ## 验证与回归
@@ -234,6 +237,7 @@ python3 tools/compose_check.py --base https://127.0.0.1:18443 --redirect http://
 - **协议细节**：帧格式、握手、`main/chan` 存活模型、开流时序都在 [docs/ARCH.md](docs/ARCH.md)，字段怪癖在 [docs/API.md](docs/API.md)；改代码前建议先读对应章节。
 - **新增行为**：同时补充 `docs/API.md` / `docs/ROUNDS.md` 和对拍工具，避免偏离官方行为。
 - **运行时开关**：`VSSGEO`、`VSWAIT`、`VSOPENWAIT`、`VSRESPTIMEOUT`、`VSTUNWAITBUSY`、`VSPREOPEN`、`VSREQTIMEOUT`、`VSQUIRK`、`VSHELL_ASSETS`、`VSLOGROTATE_MB` 等见 [docs/DEPLOY.md](docs/DEPLOY.md)。高延迟/转发链路（如 Tailscale DERP）已默认放宽握手、开流、请求与 chan 复用超时。
+- **载荷模板目录**：`-assets <dir>`（命令行）→ `VSHELL_ASSETS`（环境变量，初始化默认值）→ `own_assets/`（存在 `stageless/` 时自动识别）→ `_assets/`（默认官方提取模板）。`agent/` 源码可按 [OWN_PAYLOAD.md](OWN_PAYLOAD.md) 生成 `own_assets/`；注意服务端与测试默认使用官方 `_assets/`，自建模板未改变对拍基线。
 
 ## 已知限制
 
@@ -249,6 +253,7 @@ python3 tools/compose_check.py --base https://127.0.0.1:18443 --redirect http://
 - 本项目仅面向**合法授权的安全研究、协议逆向学习与自有系统运维测试**；使用者应自行确保对目标系统拥有明确授权，并遵守所在地法律法规。
 - 本仓库**未附带独立开源许可证**；代码与文档的对外使用范围请以仓库所有者说明为准。
 - `third_party/kcpgo/` 基于 MIT 许可的 kcp-go 修改；`tools/bin/upx-*` 遵循 UPX 的 GPL v2+ 许可；Go 依赖见 `go.mod`/`go.sum`。
+- `agent/` 与 `OWN_PAYLOAD.md` 来自 `xiaoliuhua2/vshell`（MIT，见 `agent/LICENSE`）；Windows 插件 Donut 生成参考 `Binject/go-donut`（BSD-3-Clause），详见 `THIRD_PARTY_NOTICES.md`。
 - `_assets/` 与 `ui/` 来自 VShell 4.9.3 发行包，仅用于兼容性重建与已授权环境；**对外分发或商用前请自行确认对原厂素材的合法授权**。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 致谢

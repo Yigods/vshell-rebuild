@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"vshell/rebuild/internal/httpx"
 	"vshell/rebuild/internal/logx"
@@ -538,7 +539,27 @@ func (m *Module) screenshot(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, "ERROR, null data")
 		return
 	}
+	saveScreenshotPNG(id, string(body))
 	httpx.OK(w, string(body))
+}
+
+// saveScreenshotPNG 复刻原版 Screenshot.Get 的落盘副作用：base64 解码成功时写入
+// <cwd>/screenshot/<id>/<unix>.png（目录 0766、文件 0666，失败静默忽略）。
+func saveScreenshotPNG(id int, b64 string) {
+	data, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return
+	}
+	dir := filepath.Join(wd, "screenshot", strconv.Itoa(id))
+	if _, err := os.Stat(dir); err != nil {
+		_ = os.MkdirAll(dir, 0o766)
+	}
+	name := filepath.Join(dir, strconv.FormatInt(time.Now().Unix(), 10)+".png")
+	_ = os.WriteFile(name, data, 0o666)
 }
 
 // downloadDir 是服务端保存下载文件的地方：download/<客户端 id>/<远端路径>。
