@@ -2,8 +2,11 @@ package core
 
 import (
 	"bufio"
+	"encoding/binary"
 	"io"
 	"net"
+	"strconv"
+	"strings"
 
 	"vshell/rebuild/internal/dl"
 	"vshell/rebuild/internal/logx"
@@ -74,8 +77,13 @@ func (s *Server) tryServeStage(ln *model.Listener, c net.Conn, br *bufio.Reader)
 		logx.Debugf("listener %d stage 模板缺失 %s/%s: %v", ln.Id, tgt.kind, tgt.arch, err)
 		return true
 	}
+	// 官方实测：回连配置里的 server 取请求头携带的 host:port（直连 stage 分支
+	// 即使 ws 监听也是裸 host:port，不加 ws://）。
+	port := int(binary.BigEndian.Uint16(hdr[6:8]))
+	host := strings.TrimRight(string(hdr[8:40]), "\x00")
+	server := host + ":" + strconv.Itoa(port)
 	cfg := dl.CoreConfig{
-		Server: ln.ConnectAddr,
+		Server: server,
 		Type:   ln.Mode,
 		Vkey:   ln.Vkey,
 		Proxy:  "",

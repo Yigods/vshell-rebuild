@@ -11,6 +11,7 @@
 package core
 
 import (
+	"bufio"
 	"errors"
 	"io"
 	"net"
@@ -88,6 +89,18 @@ func (m *Manager) ClientExists(id int) bool {
 	}
 	c, err := m.srv.repo.Client(id)
 	return err == nil && c != nil
+}
+
+// ClientMeta 返回库里的客户端记录（可能为 nil）。
+func (m *Manager) ClientMeta(id int) *model.Client {
+	if id == 0 || m.srv.repo == nil {
+		return nil
+	}
+	c, err := m.srv.repo.Client(id)
+	if err != nil {
+		return nil
+	}
+	return c
 }
 
 // KCPDial 以 salsa20(pad(salt)) + FEC(10,3) 拨号（/client/add tp=kcp，第 79 轮实测）。
@@ -278,10 +291,31 @@ func (m *Manager) Start(l *model.Listener) error {
 			go func(raw net.Conn) {
 				defer m.track(l.Id, raw, false)
 				conn := raw
+				if l.Mode == "tcp" || l.Mode == "ws" {
+					// 先 Peek 6 字节分流监听端口上的 HTTP 下载/脚本分支；其余字节
+					// 原样留给伪装/Upgrade/core 握手（prefixConn 保证不丢字节）。
+					br := bufio.NewReaderSize(raw, 64<<10)
+					head, err := br.Peek(6)
+					if err != nil {
+						_ = raw.Close()
+						return
+					}
+					if isListenerQueryHead(head) {
+						handleListenerQuery(raw, br, &l)
+						_ = raw.Close()
+						return
+					}
+					if isListenerScriptHead(head) {
+						handleListenerScript(raw, br, &l)
+						_ = raw.Close()
+						return
+					}
+					conn = &prefixConn{Conn: raw, r: br}
+				}
 				if l.Mode == "ws" {
 					// ws 模式先做一次 HTTP Upgrade，之后是裸 core 帧（见 ws.go）。
 					// 非 Upgrade 的 HTTP 请求回假 nginx 页；其它非 HTTP 数据直接关。
-					ws, err := upgradeWS(raw)
+					ws, err := upgradeWS(conn)
 					if err != nil {
 						if !errors.Is(err, errDisguise) {
 							logx.Debugf("listener %d ws 升级失败: %v", l.Id, err)
@@ -295,7 +329,7 @@ func (m *Manager) Start(l *model.Listener) error {
 				if l.Mode == "tcp" {
 					// tcp 模式先嗅 6 字节：HTTP 探针（GET / POST）回假 nginx 页，
 					// 否则把那 6 字节塞回去走 core 握手（第 83 轮，官方行为）。
-					nc, ok := sniffDisguise(raw)
+					nc, ok := sniffDisguise(conn)
 					if !ok {
 						return
 					}

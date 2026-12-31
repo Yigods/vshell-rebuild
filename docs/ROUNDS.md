@@ -6732,3 +6732,89 @@ Tailscale 经 DERP 中继（RTT ~370ms，且会时段性抖动/丢包）时：
   - E/F 盘 API 列表分别返回 73/50 条。
 - 临时 Linux 探测容器、客户端 #5 与临时监听器 #2 已全部清理；当前仅保留监听器 #1
   与 Windows 客户端 #3 在线。
+
+## 142 轮：参考 xiaoliuhua2/vshell 做差异审计，修复监听器 HTTP 下载/脚本、终端 Shell/GBK、屏幕限制与静态缓存
+
+对照参考项目 `https://github.com/xiaoliuhua2/vshell`（clone 到 `/tmp/ref_vshell`）逐项审计我们当前实现，
+确认并修复了以下真实功能缺口（均保持与官方 4.9.3 协议兼容）：
+
+### 1. 监听器 tcp/ws 端口的 HTTP 下载/查询/脚本分支（之前完全缺失）
+
+官方 tcp/ws 监听器在进入伪装/Upgrade/core 握手前按 `Peek(6)` 分类；我们之前只用
+`GET /`、`POST /` 走假 nginx 页，`GET /?…` 被误当成普通探针处理，`/slt` 等脚本路径也不存在。
+新增 `internal/core/listener_http.go` 并在 `internal/core/listen.go` 的 accept 循环里接入：
+
+- `GET /?a=&h=&t=&p=&encode=&stage=`：8 种平台码（w64/w32/l64/l32/a64/a32/d64/m64），
+  `t` 末尾下划线忽略（`ws_` 兼容 HTTP stager），`stage=true` 下发 `stage/<t>_<platform>`
+  并用请求里的 `h:p` 填地址端口；非 stage 下发 `shellcode`（Windows）/`stageless`（其它），
+  配置槽 `server/type/vkey/salt`、`d=30/h=10`，ws 的 server 加 `ws://`，默认 XOR 0x99
+  （`encode=false` 不 XOR，stage 分支不受 encode 影响）；响应头逐字节按官方
+  `Access-Control-Allow-Origin: *` / `application/x-download;charset=utf-8` /
+  `Content-Disposition:attachment; filename=...` / `Content-Length`。
+- `GET /?key=<hex>`：hex → AES-256-CBC(key=md5hex(Vkey), iv=前 16 字节 ASCII) → PKCS#7
+  去填充 → JSON `{arch,tp,host,port,proxy,encode,xor_byte}` → 同上下载载荷；`encode=true`
+  按 `xor_byte` 首字节 XOR；`xor_byte=""` 时只发响应头后断开，避免原版 panic 崩溃。
+- `GET /slt /slw /slk /swt /sww /swk`：按 `RequestURI` 精确匹配，Host 按第一个 `:` 拆
+  host/port（缺省 80），读 `_assets/script/linux.sh` 或 `windows.bat`，替换
+  `host.com:55555` / `h=host.com` / `p=55555` / `t=tp` / `agent`→`f5bd816f<mode>`，kcp 额外把
+  `stage=true` 换成 `stage=false&encode=false` 后按下载响应返回。
+- 直连 stage loader（40 字节 magic+port+host）的配置槽 server 改为使用请求头携带的
+  `host:port`（即使 ws 监听也不加 `ws://`），不再误用监听器 `ConnectAddr`。
+
+验证：新增 `internal/core/listener_http_test.go`（query+XOR、stage+ws 前缀+host 超长静默、
+脚本替换、key 解密）与 `stage_test.go` 改为请求 host 与 ConnectAddr 不同；线上实测
+`curl :28090/?a=l64…` 7,864,320 字节、stage 3,584 字节、`/slt` 1,824 字节、`/swk` 536 字节、
+`/?key=…` 7,864,320 字节与响应头均正确。
+
+### 2. `/api/terminal/shell` 丢弃命令输出 + Windows 终端 GBK
+
+- 我们的 `terminalShell` 发完 `M` RPC 后直接回 `result:""`，把客户端返回的命令输出/错误
+  全部丢掉；Windows 真机实测 `whoami`/`echo`/中文命令现在能返回真实结果（如
+  `yigod\27814\r\n`、`中文测试\r\n`），错误（如 `exit status 1`）按 `ERROR://` 透传。
+- 新增 `internal/module/remote/gbk.go`（内嵌 47,880 字节 GBK 映射表）：
+  `termOutputDecoder` 自适应区分合法 UTF-8（官方 ConPTY agent 原样透传）与 GBK
+  （裸管道 cmd 输出转 UTF-8，跨块半个汉字可拼接）；`terminalWs` 的 Windows 终端输出
+  经自适应解码后发 Text 帧，浏览器 UTF-8 输入在确认 GBK 模式后转回 GBK 写入流。
+  修复了 Windows 中文输出导致浏览器 WebSocket 严格 UTF-8 校验断开的问题。
+- 验证：真机 Windows #3 `/api/terminal/shell` 中文输出正常；原始 WebSocket 客户端连接
+  `/api/terminal/ws?id=3` 发 `echo 中文WS_OK` 收到合法 UTF-8 文本且包含 `中文WS_OK`。
+
+### 3. `/api/screen/ws` 缺少不支持的传输模式校验
+
+官方对 `Tp` 为 `dns/doh/dot/oss` 的客户端在升级前返回
+`{"code":-1,"message":"not support dns,doh,dot,oss"}`；之前我们直接升级并尝试开流。
+现在 `serveWS` 通过 `ClientMeta` 读取客户端 `Tp`，命中这四种模式时按官方文案拒绝；
+新增 `TestScreenUnsupportedTp`。真机 tcp 客户端屏幕 WS 仍正常：收到一个二进制帧，
+gzip 解压后是 `ff d8` 开头的 JPEG（98,612 字节压缩帧）。
+
+### 4. HTML/JS 静态资源强缓存导致前端更新不生效
+
+我们原来所有静态文件都是官方的 `Cache-Control: max-age=2592000`。上一轮修文件管理
+问题时只能给 JS 引用加 `?v=140`，但浏览器仍可能缓存旧 `index.html` 导致新 chunk 拉不到。
+参考项目对 `.html/.js` 改用 `no-cache, no-store, must-revalidate`（其它图片等资源保持
+`max-age=2592000`）。这是为解决实际更新问题做的有意偏离，已更新 `webui.go` 并线上验证：
+`/index.html`、`/app.config.js` no-cache，`/logo.png` 仍 `max-age=2592000`。
+
+### 5. 参考项目里明确**不跟改**的差异（保留我们已实测的官方兼容性）
+
+- `Client.Add` 空参数/不支持 `tp`：参考项目改返回错误包络（README 已列为有意差异）；
+  我们仍按官方实测返回 HTTP 500 空 body。
+- `secret` / `p2p` 隧道与 `p2pm`/`sert`/`rgst`、`ip_limit`/`p2p_ip`/`p2p_port` 配置：
+  参考 README 称官方支持，但我们第 119/129 轮对官方 8083 的逐项探测记录是模式白名单仅
+  `tcp/udp/socks5/http`（其余回 `the mode is not correct` 并保留库行），因此不贸然放开，
+  避免破坏已验证的官方行为；且我们的 tcp/udp/socks5/http 数据面（含 SOCKS5 UDP
+  ASSOCIATE、LocalProxy）是完整实现，参考项目自己也标注其 p2p 客户端侧未完整还原。
+- `/api/client/setlimit` 与 `own_patch.js`：参考项目自加的非官方扩展接口/前端补丁，官方没有。
+- `wss` 主动拨号、参考项目用 `client_limit` 配置键替代授权 `ClientNum`：均与官方实测不符，
+  不采纳。
+- KCP FEC padding：参考项目自己维护了一份 kcp-go 并修 `shardCache` 尾部残留；我们使用的
+  上游 kcp-go v5.7.12（`third_party/kcpgo`）编码器已有
+  `clear(shard[slen:maxSize])`，无需再改。
+- 参考项目的 `agent/` 源码与 `build_own_assets.py`：我们使用官方 `_assets` 模板与自身
+  逆向文档，不引入该套自研 agent。
+
+### 回归
+
+- `go vet ./...`、`go test ./...` 全过（含新增 listener_http / gbk 测试）。
+- Docker 重建部署、监听器 #1 启动、Windows #3 恢复在线；线上验证终端 API/WS、屏幕 WS、
+  静态缓存头、监听器 HTTP 下载/脚本/key 分支均通过。

@@ -31,8 +31,10 @@ func TestTryServeStageWindowsAmd64(t *testing.T) {
 		PingInterval: 20, DisconnectTimeout: 60,
 	}
 	// 40 字节请求：magic + 大端端口 + 32 字节 host（服务端不校验 host/port）。
-	pkt := append([]byte("w64   "), byte(0x6d), byte(0xba))
-	host := []byte("100.104.230.76")
+	// 请求头里的 host:port 与监听器 ConnectAddr 故意不同：官方直连 stage 用请求里
+	// 携带的 host:port 填配置槽（不是 ConnectAddr）。
+	pkt := append([]byte("w64   "), byte(0x12), byte(0x34))
+	host := []byte("9.8.7.6")
 	pkt = append(pkt, host...)
 	pkt = append(pkt, bytes.Repeat([]byte{0}, 32-len(host))...)
 
@@ -75,7 +77,7 @@ func TestTryServeStageWindowsAmd64(t *testing.T) {
 	}
 	// 期望值：同一模板写入固定 d=30/h=10 的监听器配置槽。
 	want := append([]byte(nil), asset...)
-	cfg := dl.CoreConfig{Server: ln.ConnectAddr, Type: ln.Mode, Vkey: ln.Vkey, Salt: ln.EncryptSalt, D: 30, H: 10}
+	cfg := dl.CoreConfig{Server: "9.8.7.6:4660", Type: ln.Mode, Vkey: ln.Vkey, Salt: ln.EncryptSalt, D: 30, H: 10}
 	if _, err := dl.PatchCore(want, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +88,7 @@ func TestTryServeStageWindowsAmd64(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotCfg.Server != ln.ConnectAddr || gotCfg.Vkey != ln.Vkey || gotCfg.Salt != ln.EncryptSalt ||
+	if gotCfg.Server != "9.8.7.6:4660" || gotCfg.Vkey != ln.Vkey || gotCfg.Salt != ln.EncryptSalt ||
 		gotCfg.Type != "tcp" || gotCfg.D != 30 || gotCfg.H != 10 || gotCfg.L || gotCfg.E {
 		t.Fatalf("配置槽字段不符: %+v", gotCfg)
 	}

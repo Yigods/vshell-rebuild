@@ -77,7 +77,14 @@ func Handler(sub fs.FS, auth bool, user, pass, title string) http.Handler {
 		// 官方的静态响应头：`Cache-Control: max-age=2592000` + `Last-Modified: 当前时间`，
 		// 且**没有** Accept-Ranges（Go 的 http.FileServer 会加，所以这里自己写 body）。
 		// http.FileServer 还会把 /index.html 301 到 "./"（浏览器跟着就死循环），也必须绕开。
-		w.Header().Set("Cache-Control", "max-age=2592000")
+		// 参考项目修正：HTML/JS 不能强缓存，否则更新服务端 UI 后浏览器仍执行旧
+		// index.html / 旧 chunk（曾导致文件管理页一直显示旧逻辑）。静态图片等资源
+		// 继续沿用官方的 max-age=2592000。
+		cc := "max-age=2592000"
+		if strings.HasSuffix(p, ".html") || strings.HasSuffix(p, ".js") {
+			cc = "no-cache, no-store, must-revalidate"
+		}
+		w.Header().Set("Cache-Control", cc)
 		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		_, _ = w.Write(data)
@@ -93,7 +100,7 @@ func serveAppConfig(w http.ResponseWriter, title string) {
 		`Object.defineProperty(window,"__PRODUCTION____APP__CONF__",` +
 		`{configurable:false,writable:false,});`
 	w.Header().Set("Content-Type", "application/javascript")
-	w.Header().Set("Cache-Control", "max-age=2592000")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	_, _ = io.WriteString(w, body)
