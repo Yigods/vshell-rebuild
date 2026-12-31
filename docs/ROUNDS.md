@@ -6818,3 +6818,69 @@ gzip 解压后是 `ff d8` 开头的 JPEG（98,612 字节压缩帧）。
 - `go vet ./...`、`go test ./...` 全过（含新增 listener_http / gbk 测试）。
 - Docker 重建部署、监听器 #1 启动、Windows #3 恢复在线；线上验证终端 API/WS、屏幕 WS、
   静态缓存头、监听器 HTTP 下载/脚本/key 分支均通过。
+
+---
+
+## 第 143 轮：屏幕页“开启失败。不支持 DNS、OSS 协议”根因与屏幕流连续出帧修复
+
+### 1. 现象与误报来源
+
+用户反馈屏幕监控页点“查看屏幕/屏幕控制”仍提示“开启失败。不支持 DNS、OSS 协议”。
+
+- 这句文案不是服务端判断，而是前端两个 chunk 里 `WebSocket.onerror` 写死的通用提示：
+  `ui/assets/vn-sfWjBP.js`（ScreenIndex 预览）和 `ui/assets/vl9djw6e1.js`（ScreenTab 控制页）。
+- 服务端 `internal/module/remote/ws.go` 只对 `Tp ∈ {dns,doh,dot,oss}` 的客户端在升级前返回
+  `{"code":-1,"message":"not support dns,doh,dot,oss"}`；当前 Windows 客户端 #3 是 `tcp`，
+  完全允许屏幕流，并不是被误判成 DNS/OSS。
+- 临时建 DNS/OSS 监听器验证：添加/启动/停止/删除都正常，没有“不支持协议”的报错。
+
+### 2. 根因一：前端长连接泄漏，占满唯一的 chan
+
+- `ScreenIndex` 点“查看屏幕”建立预览 WS 后，再点“屏幕控制”会新开浏览器标签，但旧页面的
+  预览 WS 没有关闭，原页面一直占着客户端唯一一条 chan；新标签的 `/api/screen/ws` 等
+  `VSTUNWAITBUSY`（8s）拿不到 chan 被裸关闭 → 浏览器触发 `onerror` → 弹出那句硬编码提示。
+- `ScreenTab` 只在 canvas 上挂了无效的 `onBeforeunload`，SPA 路由切换/组件卸载时不关 WS；
+  `TerminalTab` 也没有卸载清理，重复点“交互式终端”还会用新 WS 覆盖旧引用、旧 WS 永久泄漏。
+- 修复（三个 chunk，并把 `?v=140` 统一升到 `?v=143` 破坏缓存）：
+  - `ScreenIndex`：关闭/卸载/切换控制页前先发 `{"type":"10"}` 并关闭预览 WS、清空回调；
+    点击“屏幕控制”先 `v()` 关预览再开新标签。
+  - `ScreenTab`：新增组件卸载清理与页面离开清理，关旧 WS 前发 `type10`、清空 handler；
+    重复连接前先关旧连接。
+  - `TerminalTab`：新建交互式终端前关闭旧 WS；卸载/关闭终端时清 `onclose` 并关闭。
+  - `onerror`/`onclose` 只提示一次，改成可定位的文案：
+    “屏幕开启失败：请确认客户端在线且通道未被其他终端/屏幕占用（DNS/OSS 协议不支持屏幕）”。
+- 服务端 `ServeStream` 在屏幕流收尾（用户侧关闭）时，先补一条屏幕控制
+  `{"type":"10"}` 再发 `07`，确保官方客户端及时释放屏幕采集与按住的鼠标键。
+
+### 3. 根因二：05 流控 ACK 口径写错，屏幕流中途停住
+
+- 官方/参考实现的 `05` 帧 8 字节载荷是：
+  `[u32 LE 本次消费增量 delta][u32 LE 窗口常量 0x2ebfc = 191484]`。
+- 旧实现把低 32 位当“累计已收字节”，窗口写成 191996，并且只在收到完整 03 末片后才把
+  攒下的 `04` 数据写给 WebSocket。实测屏幕流第一帧完整后，第二帧/后续帧发到中途就停住
+  （客户端按 delta 扣窗口），WebSocket 侧表现为只有第一帧或长时间无更新。
+- 修复：
+  - `internal/core/chan.go`：`chanWindow=191484`，`ack(ch, delta)` 按增量编码；
+    `waitAck` 对客户端 05 的 delta 做累加（原来直接覆盖为单次值）；
+    `runRequest` 响应分片每片按 `len(frame)` 的 delta 回 ack。
+  - `internal/core/tunnel.go`：`ServeStream` 对 04/03 数据帧都按帧长度 delta 回 ack
+    （兼容 KCP 明文合并时把合并进来的后续帧长度一起计入 delta）。
+  - 新增 `internal/core/chan_ack_test.go::TestAckPayloadDeltaAndWindow` 锁定 05 字节布局。
+
+### 4. Windows #3（tcp / Tailscale）真机回归
+
+重新构建部署后重启监听器 #1，客户端 #3 在约 10~20 秒内自动重连（Tailscale 经 DERP）：
+
+- 屏幕流 A（2s）：收到 **17** 个完整二进制 gzip/JPEG 帧，共 2,164,473 字节；
+  关闭后立刻开屏幕流 B（2s）：仍收到 **16** 帧，共 1,611,562 字节（同一 chan 可连续复用）。
+- 屏幕控制流 C（2s，发鼠标移动 + 左键点击）：收到 **19** 帧，共 1,791,726 字节，
+  控制输入路径正常。
+- `/api/screenshot/get?id=3&quality=small`：code=0，result 153,680 字符。
+- `/api/terminal/ws` 交互式终端：发送 `echo WS143_OK` 正常回显。
+- `file/edit` 写入 300KB 中文内容 → `file/cat` 逐字节一致 → `file/rm` 成功；
+  `file/ls C:\` 返回 49 项（盘符/大文件流控未受 delta 改动影响）。
+
+### 5. 回归
+
+容器内 `gofmt` / `go vet ./...` / `go test ./...` 全过；三个改动的 JS chunk 均通过
+`node --check`；`ui/index.html` 与所有 JS 引用的缓存版本统一为 `?v=143`。

@@ -209,6 +209,13 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 	// 请求等 10s 开流确认超时，chan 被判死）。
 	closeStream := func() {
 		if closeSent.CompareAndSwap(false, true) {
+			// 屏幕流收尾：先给客户端补一条前端离开控制 {"type":"10"}，让官方
+			// 客户端及时释放屏幕采集/按住的按键，再发 07 关流。浏览器崩溃或
+			// 旧页面未发送 type10 时，仅靠 07 可能让客户端的屏幕采集协程挂在
+			// 原流上，导致同一客户端后续屏幕流拿不到画面（直到 chan 重连）。
+			if sc.ConnType == "screen" {
+				_ = sess.sendRaw(ch, []byte(`{"type":"10"}`))
+			}
 			_ = sess.ctl(ctlClose, ch, nil)
 		}
 	}
@@ -237,7 +244,6 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 	}()
 
 	// 客户端 → 用户：读到裸数据就往用户那边写，顺带回 05 流控。
-	var recv uint32
 	var pending []byte // 04（还有后续）帧攒到这里，收到 03 才写给用户侧
 	for {
 		// 用户那边断开（done 关闭）之后要尽快退出、把 chan 还回去，否则这条 chan
@@ -305,6 +311,7 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 			// 客户端紧挨着发来的两帧（VS-TERM-OK 12B + 提示符 32B）会合成一条
 			// 44 字节的 WS 消息；原来一帧一条消息，wsprobe 里对不上。
 			data := frame
+			delta := uint32(len(frame))
 			// 第 74 轮实测（fakeclient 回显隧道/终端数据打官方 8083）：
 			//   客户端回 **04**（"还有后续"）时官方**不往用户侧写**（用户 recv 超时），
 			//   只有收到 **03**（末片）才把攒下的数据一次性写出去（FCECHO3=1 回 03，
@@ -334,17 +341,16 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 						break
 					}
 					data = append(data, more...)
-					recv += uint32(n2)
+					delta += uint32(n2)
 					if hdr[0] == ctlReqData {
 						last = true
 					}
 				}
 			}
 			pending = append(pending, data...)
-			recv += uint32(len(frame))
 			if !last {
 				// 04 = 还有后续：攒着，等 03 再一起写（与官方一致）。
-				_ = sess.ack(ch, recv)
+				_ = sess.ack(ch, delta)
 				continue
 			}
 			if _, err := rw.Write(pending); err != nil {
@@ -356,7 +362,7 @@ func (s *Server) ServeStream(clientID int, sc StreamCfg, rw io.ReadWriter) {
 				return
 			}
 			pending = pending[:0]
-			_ = sess.ack(ch, recv)
+			_ = sess.ack(ch, delta)
 			continue
 		}
 		if len(pt) == 13 && pt[0] == ctlAck {

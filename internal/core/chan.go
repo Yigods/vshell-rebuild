@@ -9,7 +9,7 @@ package core
 //	S>C  04 <u32 流号> <u16 n> + 一帧          请求续片（后面还有）
 //	C>S  04 <u32 流号> <u16 n> + 一帧          响应分片，还有后续
 //	C>S  03 <u32 流号> <u16 n> + 一帧          响应最后一片
-//	双方  05 <u32 流号> <u32 已收> <u32 窗口>    收了多少字节（窗口恒 191996）
+//	双方  05 <u32 流号> <u32 增量> <u32 窗口>    本片消费了多少字节（窗口 191484）
 //	任一方 07 <u32 流号>                       关流
 //
 // 分片载荷的布局：第一片最前面多一个 u32（本片数据长度），随后是 "->|"，
@@ -32,14 +32,17 @@ const (
 	ctlOpenChan = 0x06 // 服务端请求开流（5 字节：type + u32 流号）
 	ctlReqData  = 0x03 // 数据（最后一片）
 	ctlRespData = 0x04 // 数据（后面还有）
-	ctlAck      = 0x05 // 已收字节 + 窗口
+	ctlAck      = 0x05 // 本次消费增量 + 窗口
 	ctlClose    = 0x07 // 关流
 
 	// 客户端每片就这么大（抓包里 4085 = 4 字节长度 + 4081 数据）。
 	chanChunk = 4081
 
-	// 原程序每条 05 帧后四个字节都是这个常数，看起来是窗口/上限，照抄。
-	chanWindow = 191996
+	// 05 帧载荷 8 字节：[u32 LE 本次消费的增量 delta][u32 LE 窗口常量 0x2ebfc=191484]。
+	// 参考实现 muxWindowHigh=0x2ebfc；官方抓包 S>C 的 05 也是
+	// `05 <ch> <delta> fc eb 02 00`。之前把低 32 位当累计已收、窗口写成 191996，
+	// 屏幕流第二帧会在中途停住（客户端按 delta 扣窗口），改成官方口径。
+	chanWindow = 191484
 
 	bodyOpen  = "->|"
 	bodyClose = "|<-"
@@ -69,10 +72,10 @@ func (s *session) ctl(typ byte, ch uint32, extra []byte) error {
 	return s.send(hdr)
 }
 
-// ack 上报"已收多少字节"，窗口恒为 chanWindow。
-func (s *session) ack(ch, recv uint32) error {
+// ack 上报本次又消费了多少字节（delta），窗口常量恒为 chanWindow。
+func (s *session) ack(ch, delta uint32) error {
 	var ex [8]byte
-	binary.LittleEndian.PutUint32(ex[0:], recv)
+	binary.LittleEndian.PutUint32(ex[0:], delta)
 	binary.LittleEndian.PutUint32(ex[4:], chanWindow)
 	return s.ctl(ctlAck, ch, ex[:])
 }
@@ -228,10 +231,8 @@ func (s *session) waitAck(acked *int64) bool {
 			v := int64(binary.LittleEndian.Uint32(pt[5:9]))
 			logx.Debugf("窗口上报 流=%d 对方已收=%d 窗口=%d",
 				binary.LittleEndian.Uint32(pt[1:5]), v, binary.LittleEndian.Uint32(pt[9:13]))
-			// 客户端的"已收"字段不是单调累计的（实测同一流上会出现
-			// 61275 → 40850 → 0 → 4085 → 0 … 的乱序/重复值），所以不能用
-			// "只接受更大的值"来过滤，否则会把后面所有上报都当陈旧值丢掉而死等。
-			*acked = v
+			// 低 32 位是增量 delta（不是累计值）；把它累加进已确认字节。
+			*acked += v
 			return true
 		}
 		if len(pt) == 5 && pt[0] == ctlClose {
@@ -635,7 +636,6 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 	}
 
 	var out []byte
-	var recv uint32
 	var total int // 首片 u32 里声明的正文长度（0 = 没读到）
 	first := true
 	last := false // 收到过末片（03）
@@ -686,8 +686,8 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 			if s.isKCP && os.Getenv("VSKCPHDRACK") != "0" {
 				// kcp 虚连接实测：客户端多片响应（04）写完 7 字节头之后就不动了，
 				// 官方服务端也一样卡住（relay 抓包 C>S 7 0401000000f50f 之后没有下文）。
-				// 收到头就先回一条 05（已收字节 + 窗口）试试能不能把它推下去。
-				_ = s.ack(ch, recv)
+				// 收到头就先回一条 05（0 增量 + 窗口）试试能不能把它推下去。
+				_ = s.ack(ch, 0)
 			}
 			frame, err := s.rd()
 			if err != nil {
@@ -710,20 +710,14 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 				first = false
 			}
 			out = append(out, data...)
-			// recv 只累计**内容**字节（首片的 u32 长度头、"->|"、"|<-" 都不算）：
-			// 按整帧载荷累计时会比客户端自己的账多 7 字节，跨窗口那一笔会错位，
-			// 表现为大响应里偶尔少 1 个字节（1MB 的第 232838 字节处）。
-			// 客户端流控的"已发"按数据片整帧长度计（含首片 4 字节长度与
-			// "->|"/"|<-" 包边）；ack 的已收必须回同口径的整帧字节数。
-			// 原来这里只加去掉包边后的 len(data)，比客户端少 7 字节：小响应
-			// 无所谓，但截图这种 >192KB 的响应发到 46 片（窗口 191996 边界）
-			// 后客户端认为还有未确认字节，永远停在窗口边界不再发下一片。
-			recv += uint32(len(frame))
+			// 05 ack 按整片载荷字节数上报本次消费的增量 delta（首片的 4 字节
+			// 长度头、"->|"/"|<-" 包边都算在 delta 内），窗口字段用 0x2ebfc。
+			delta := uint32(len(frame))
 			// 末片（03）：客户端随后就关流
 			if pt[0] == ctlReqData {
 				last = true
 				if os.Getenv("VSNOACK") != "1" {
-					_ = s.ack(ch, recv)
+					_ = s.ack(ch, delta)
 				}
 				// 第 72 轮实测（fakeclient 打官方 8083）：官方在收到末片、ack 之后
 				// **紧接着发一条 07 关流**（`OPEN ch=1 → REQ → CLOSE ch=1`，2ms 内），
@@ -742,7 +736,7 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 			// 开 ack 之后 64KB~256KB 全部 4~17ms 通过（官方 4~10ms）。
 			// VSNOACK=1 关掉，保留给对照实验。
 			if os.Getenv("VSNOACK") != "1" {
-				if err := s.ack(ch, recv); err != nil {
+				if err := s.ack(ch, delta); err != nil {
 					return out, err
 				}
 			}
@@ -754,7 +748,7 @@ func (s *session) runRequest(req, body []byte) ([]byte, error) {
 		}
 		// 07：关流
 		if len(pt) == 5 && pt[0] == ctlClose {
-			_ = s.ack(ch, recv)
+			_ = s.ack(ch, 0)
 			if os.Getenv("VSSTREAMCLOSE") == "1" {
 				_ = s.ctl(ctlClose, ch, nil)
 			}
